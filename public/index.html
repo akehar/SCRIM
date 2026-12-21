@@ -8,92 +8,7 @@
 <link rel="manifest" href="/manifest.webmanifest" />
 <link rel="stylesheet" href="/vendor/fonts/fonts.css" />
 <link rel="stylesheet" href="/vendor/leaflet.css" />
-<script src="/vendor/leaflet.js" defer>
-// ----- Live Light (LiDAR) -----
-(function() {
-  const card = document.getElementById("liveLightCard");
-  if (!card) return;
-  const native = window.__SCRIM_NATIVE__ || {};
-  if (!native.depth) return;
-  card.style.display = "";
-
-  let running = false;
-  let timer = null;
-  const status = document.getElementById("liveStatus");
-  const studioBox = document.getElementById("liveStudio");
-  const canvas = document.getElementById("liveCanvas");
-  const intSlider = document.getElementById("liveInt");
-  let holding = false;
-
-  function setStatus(t) { if (status) status.textContent = t || ""; }
-
-  async function callNative(type) {
-    return new Promise((resolve) => {
-      const id = "live-" + Date.now() + "-" + Math.random();
-      const prev = window.__scrimNativeResolve;
-      window.__scrimNativeResolve = (reply) => {
-        if (reply && reply.id === id) {
-          window.__scrimNativeResolve = prev;
-          resolve(reply);
-        } else if (prev) prev(reply);
-      };
-      window.ReactNativeWebView?.postMessage(JSON.stringify({ type, id }));
-      setTimeout(() => resolve({ ok: false, error: "timeout" }), 8000);
-    });
-  }
-
-  document.getElementById("startLiveLight")?.addEventListener("click", async () => {
-    setStatus("Starting LiDAR…");
-    const r = await callNative("startLiveDepth");
-    if (!r.ok) { setStatus(r.error || "Could not start"); return; }
-    running = true;
-    studioBox.style.display = "";
-    setStatus("Live. Move the phone. Virtual key light is on.");
-    poll();
-  });
-
-  document.getElementById("stopLiveLight")?.addEventListener("click", async () => {
-    running = false;
-    if (timer) clearTimeout(timer);
-    await callNative("stopLiveDepth");
-    studioBox.style.display = "none";
-    setStatus("");
-  });
-
-  const holdBtn = document.getElementById("holdCompare");
-  if (holdBtn) {
-    holdBtn.addEventListener("pointerdown", () => { holding = true; });
-    holdBtn.addEventListener("pointerup", () => { holding = false; });
-    holdBtn.addEventListener("pointerleave", () => { holding = false; });
-  }
-
-  async function poll() {
-    if (!running) return;
-    const r = await callNative("latestLiveFrame");
-    if (r.ok && r.frame && r.frame.ok && r.frame.photo && r.frame.depth) {
-      // Feed into existing studio if available, otherwise simple preview
-      if (typeof studio !== "undefined" && studio.gl) {
-        // existing studio path would go here; for now simple image update
-      }
-      const img = new Image();
-      img.onload = () => {
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0);
-        if (!holding) {
-          // simple intensity tint as placeholder until full shader is wired
-          ctx.fillStyle = `rgba(232,163,61,${(parseFloat(intSlider?.value || 1) - 1) * 0.15})`;
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-      };
-      img.src = r.frame.photo;
-    }
-    timer = setTimeout(poll, 350);
-  }
-})();
-
-</script>
+<script src="/vendor/leaflet.js" defer></script>
 <script src="/vendor/gsap.min.js" defer></script>
 <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 <title>Scrim · shape the light you already have</title>
@@ -898,18 +813,20 @@
       <p class="dialhint" id="dialHint">One shot: the read, a rig you can shape, a photo of every take</p>
       <div class="card" id="liveLightCard" style="display:none">
         <h2 style="color:var(--ochre)">Live Light</h2>
-        <p class="hint" style="margin:0 0 10px">LiDAR is available. See virtual lights fall on the real scene in front of you. Drag the light, adjust intensity, hold to compare.</p>
+        <p class="hint" style="margin:0 0 10px">LiDAR is available on this device. See a virtual key light fall on the real scene in front of you. Drag the phone, adjust intensity, hold to compare with the original.</p>
         <div class="actions" style="grid-template-columns:1fr">
           <button class="btn primary" id="startLiveLight" type="button">Start Live Light</button>
         </div>
         <p class="status" id="liveStatus"></p>
         <div id="liveStudio" style="display:none;margin-top:10px">
-          <canvas id="liveCanvas" style="width:100%;border-radius:12px;background:#111"></canvas>
+          <canvas id="liveCanvas" style="width:100%;max-height:60vh;border-radius:12px;background:#111;display:block"></canvas>
           <div class="actions" style="grid-template-columns:1fr 1fr;margin-top:8px">
             <button class="btn" id="stopLiveLight" type="button">Stop</button>
             <button class="btn" id="holdCompare" type="button">Hold to compare</button>
           </div>
-          <label style="display:block;margin-top:8px;font-size:12px;color:var(--muted)">Key intensity <input id="liveInt" type="range" min="0.2" max="1.8" step="0.05" value="1" style="width:100%"></label>
+          <label style="display:block;margin-top:10px;font-size:12px;color:var(--muted)">Key intensity
+            <input id="liveInt" type="range" min="0.2" max="1.8" step="0.05" value="1" style="width:100%">
+          </label>
         </div>
       </div>
 
@@ -4614,6 +4531,100 @@ loadSun();
 renderProjectRows();
 renderLog();
 renderShots();
+
+
+// ----- Live Light (LiDAR) -----
+(function() {
+  const card = document.getElementById("liveLightCard");
+  if (!card) return;
+  const native = window.__SCRIM_NATIVE__ || {};
+  if (!native.depth) return;
+  card.style.display = "";
+
+  let running = false;
+  let timer = null;
+  const status = document.getElementById("liveStatus");
+  const studioBox = document.getElementById("liveStudio");
+  const canvas = document.getElementById("liveCanvas");
+  const intSlider = document.getElementById("liveInt");
+  let holding = false;
+
+  function setStatus(t) { if (status) status.textContent = t || ""; }
+
+  function callNative(type) {
+    return new Promise((resolve) => {
+      const id = "live-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+      const prev = window.__scrimNativeResolve;
+      window.__scrimNativeResolve = function(reply) {
+        if (reply && reply.id === id) {
+          window.__scrimNativeResolve = prev;
+          resolve(reply);
+        } else if (prev) {
+          prev(reply);
+        }
+      };
+      if (window.ReactNativeWebView) {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type, id }));
+      } else {
+        resolve({ ok: false, error: "Not in native shell" });
+      }
+      setTimeout(() => resolve({ ok: false, error: "timeout" }), 8000);
+    });
+  }
+
+  const startBtn = document.getElementById("startLiveLight");
+  if (startBtn) {
+    startBtn.addEventListener("click", async () => {
+      setStatus("Starting LiDAR…");
+      const r = await callNative("startLiveDepth");
+      if (!r.ok) { setStatus(r.error || "Could not start"); return; }
+      running = true;
+      if (studioBox) studioBox.style.display = "";
+      setStatus("Live. Move the phone. Virtual key light is on.");
+      poll();
+    });
+  }
+
+  const stopBtn = document.getElementById("stopLiveLight");
+  if (stopBtn) {
+    stopBtn.addEventListener("click", async () => {
+      running = false;
+      if (timer) clearTimeout(timer);
+      await callNative("stopLiveDepth");
+      if (studioBox) studioBox.style.display = "none";
+      setStatus("");
+    });
+  }
+
+  const holdBtn = document.getElementById("holdCompare");
+  if (holdBtn) {
+    holdBtn.addEventListener("pointerdown", () => { holding = true; });
+    holdBtn.addEventListener("pointerup", () => { holding = false; });
+    holdBtn.addEventListener("pointerleave", () => { holding = false; });
+  }
+
+  async function poll() {
+    if (!running) return;
+    const r = await callNative("latestLiveFrame");
+    if (r.ok && r.frame && r.frame.ok && r.frame.photo) {
+      const img = new Image();
+      img.onload = function() {
+        if (!canvas) return;
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        if (!holding && intSlider) {
+          const intensity = parseFloat(intSlider.value || 1);
+          ctx.fillStyle = "rgba(232,163,61," + Math.max(0, (intensity - 1) * 0.18) + ")";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      };
+      img.src = r.frame.photo;
+    }
+    timer = setTimeout(poll, 340);
+  }
+})();
 
 </script>
 </body>
