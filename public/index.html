@@ -189,16 +189,18 @@
     -webkit-tap-highlight-color: transparent; color: inherit;
   }
   .dialbtn:focus-visible { outline: 2px solid var(--ochre); outline-offset: 6px; }
-  .dial { display: block; width: 100%; height: 100%; transition: filter 0.4s ease; }
+  .dial { display: block; width: 100%; height: 100%; }
   .dialpulse { position: absolute; inset: 0; border-radius: 50%; pointer-events: none; }
   .dialbtn.needstap .dialpulse { animation: dialPulse 1.9s ease-out infinite; }
   @keyframes dialPulse {
     0% { box-shadow: 0 0 0 0 rgba(232,163,61,0.45); }
     100% { box-shadow: 0 0 0 18px rgba(232,163,61,0); }
   }
-  .dialbtn.aligned .dial { filter: drop-shadow(0 0 16px rgba(232,163,61,0.65)); }
-  /* view-box origin: 60px 60px is the dial's centre in SVG units */
-  .dial .needle, .dial .dialcard { transform-origin: 60px 60px; transition: transform 0.35s ease-out, opacity 0.3s ease; }
+  .dialbtn { transition: box-shadow 0.35s ease; }
+  .dialbtn.aligned { box-shadow: 0 0 0 2px rgba(232,163,61,0.85), 0 0 30px rgba(232,163,61,0.5); }
+  /* rotation is driven frame by frame from script (SVG transform attribute);
+     a CSS transition here would fight it */
+  .dial .needle { transition: opacity 0.3s ease; }
   .compasstext { font-size: 20px; line-height: 1.3; margin-top: 6px; }
   .compasstext small { display: block; color: var(--muted); font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; margin-top: 4px; }
 
@@ -1516,22 +1518,46 @@ function renderWhen() {
 
 let compassOn = false;            // live heading events are arriving
 let compassState = "waiting";     // waiting | needsTap | active | noCompass | denied
-let smoothHeading = null;
 let wasAligned = false;
-const dialAngle = { needle: 0, card: 0 }; // unwrapped degrees
+let compassAcc = null;            // iOS: ± degrees; large means it needs calibrating
 
 const compassNeedsPermission = () =>
   typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function";
 const cardinal = (deg) => ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round((((deg % 360) + 360) % 360) / 45) % 8];
 const wrap180 = (d) => ((d % 360) + 540) % 360 - 180;
 
-// Turn by the SHORTEST path. The transition animates the raw number, so
-// stepping 359° → 1° as the sun crosses the top used to whip the needle
-// 358° the long way round. Keeping the angle unwrapped makes it a 2° nudge.
-function turnTo(key, el, target) {
-  dialAngle[key] += wrap180(target - dialAngle[key]);
-  el.style.transform = `rotate(${dialAngle[key]}deg)`;
+/* Motion. Readings arrive ~60 times a second and are noisy, so they only
+   set a TARGET. One animation loop eases the shown heading toward it at the
+   screen's refresh rate, frame-rate independent and always the short way
+   round. No CSS transitions: a transition restarted 60 times a second never
+   finishes, which is what made the needle lurch and lag. */
+let targetHeading = null;
+let shownHeading = null;
+let dialRaf = 0, dialLastT = 0, dialTextAt = 0;
+const DIAL_TAU_MS = 110; // ~0.1 s to close most of a gap: steady, never sluggish
+
+function startDialLoop() { if (!dialRaf) { dialLastT = 0; dialRaf = requestAnimationFrame(dialFrame); } }
+function stopDialLoop() { cancelAnimationFrame(dialRaf); dialRaf = 0; }
+
+function dialFrame(t) {
+  dialRaf = requestAnimationFrame(dialFrame);
+  if (targetHeading == null) return;
+  const dt = dialLastT ? Math.min(100, t - dialLastT) : 16;
+  dialLastT = t;
+  if (shownHeading == null) shownHeading = targetHeading;
+  const gap = wrap180(targetHeading - shownHeading);
+  if (Math.abs(gap) > 0.01) {
+    shownHeading = (shownHeading + gap * (1 - Math.exp(-dt / DIAL_TAU_MS)) + 360) % 360;
+    heading = shownHeading;
+    paintDial();
+    if (stream) drawARStrip();
+  }
+  if (t - dialTextAt > 160) { dialTextAt = t; renderCompassText(); }
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopDialLoop();
+  else if (compassOn) startDialLoop();
+});
 
 function setCompassState(s) {
   compassState = s;
@@ -1546,79 +1572,98 @@ function setCompassState(s) {
 
 function handleOrientation(e) {
   let h = null;
-  if (typeof e.webkitCompassHeading === "number") h = e.webkitCompassHeading;
-  else if (e.absolute && typeof e.alpha === "number") h = (360 - e.alpha) % 360;
-  if (h == null) return;
-  // low-pass with wraparound: magnetometer noise no longer makes it shiver
-  smoothHeading = smoothHeading == null ? h : (smoothHeading + wrap180(h - smoothHeading) * 0.2 + 360) % 360;
-  heading = smoothHeading;
-  if (!compassOn) { compassOn = true; setCompassState("active"); }
-  else renderCompass();
-  drawARStrip();
+  if (typeof e.webkitCompassHeading === "number") {
+    // iOS reports -1 while the compass is uncalibrated: that is not a heading
+    if (e.webkitCompassHeading >= 0 && e.webkitCompassHeading <= 360) h = e.webkitCompassHeading;
+    compassAcc = typeof e.webkitCompassAccuracy === "number" && e.webkitCompassAccuracy >= 0 ? e.webkitCompassAccuracy : null;
+  } else if (e.absolute && typeof e.alpha === "number") {
+    h = (360 - e.alpha) % 360;
+  }
+  if (h == null || !Number.isFinite(h)) return;
+  targetHeading = h % 360;
+  if (!compassOn) {
+    compassOn = true;
+    // swing in from the north-up sky map to where you actually face
+    shownHeading = 0;
+    heading = 0;
+    setCompassState("active");
+  }
+  startDialLoop();
 }
 
-function renderCompass() {
-  const needle = $("needle"), card = $("dialCard"), txt = $("compassTxt"), hint = $("compassHint");
+const setRot = (el, deg) => el.setAttribute("transform", `rotate(${deg.toFixed(2)} 60 60)`);
+
+// geometry only: cheap enough to run every frame
+function paintDial() {
+  const needle = $("needle"), card = $("dialCard");
   const live = compassState === "active" && heading != null;
   const up = live ? heading : 0; // top of the dial: where you face, or north
-  turnTo("card", card, -up);
+  setRot(card, -up);
+  if (!sun) { needle.setAttribute("opacity", "0"); setAligned(false); return; }
+  const n = sun.now;
+  needle.setAttribute("opacity", n.altitudeDeg > -6 ? "1" : "0.35");
+  setRot(needle, n.azimuthDeg - up);
+  if (live && n.altitudeDeg > -6) {
+    const off = Math.abs(wrap180(n.azimuthDeg - heading));
+    // lock on inside 6°, let go past 10°: the glow can't flicker at the edge
+    setAligned(wasAligned ? off <= 10 : off <= 6);
+  } else {
+    setAligned(false);
+  }
+}
+
+function setAligned(on) {
+  if (on === wasAligned) return;
+  wasAligned = on;
+  $("dialBtn").classList.toggle("aligned", on);
+  if (on) { try { navigator.vibrate?.(12); } catch { /* haptics are a bonus */ } }
+}
+
+// words: a few times a second at most, and only touched when they change
+let dialLastTxt = null, dialLastHint = null;
+function setDialText(txtHtml, hintHtml) {
+  if (txtHtml !== dialLastTxt) { $("compassTxt").innerHTML = txtHtml; dialLastTxt = txtHtml; }
+  if (hintHtml !== dialLastHint) { $("compassHint").innerHTML = hintHtml; dialLastHint = hintHtml; }
+}
+
+function renderCompassText() {
+  const live = compassState === "active" && heading != null;
   const small = (t) => `<small>${t}</small>`;
+  const calibrate = live && compassAcc != null && compassAcc > 25
+    ? `The compass is unsure (±${Math.round(compassAcc)}°). Wave the phone in a figure 8 to calibrate it.`
+    : null;
 
   if (!sun) {
-    needle.setAttribute("opacity", "0");
-    $("dialBtn").classList.remove("aligned");
-    if (live) {
-      txt.innerHTML = `Facing ${Math.round(heading)}° ${cardinal(heading)}` + small("north is the N on the dial");
-      hint.textContent = "Set your location and the sun joins the dial.";
-    } else if (compassState === "needsTap") {
-      txt.textContent = "Tap the dial to wake the compass";
-      hint.textContent = "Set your location too, and it will point at the sun.";
-    } else {
-      txt.textContent = "Set your location to find the sun";
-      hint.textContent = "";
-    }
+    if (live) setDialText(`Facing ${Math.round(heading)}° ${cardinal(heading)}` + small("north is the N on the dial"), calibrate || "Set your location and the sun joins the dial.");
+    else if (compassState === "needsTap") setDialText("Tap the dial to wake the compass", "Set your location too, and it will point at the sun.");
+    else setDialText("Set your location to find the sun", "");
     return;
   }
 
   const n = sun.now;
   const altTxt = n.altitudeDeg > 0 ? `${n.altitudeDeg}° above the horizon`
     : n.altitudeDeg > -6 ? "just below the horizon" : "below the horizon tonight";
-  needle.setAttribute("opacity", n.altitudeDeg > -6 ? "1" : "0.35");
-  turnTo("needle", needle, n.azimuthDeg - up);
 
   if (live) {
     const rel = wrap180(n.azimuthDeg - heading);
-    const aligned = Math.abs(rel) <= 8 && n.altitudeDeg > -6;
-    $("dialBtn").classList.toggle("aligned", aligned);
-    if (aligned && !wasAligned) { try { navigator.vibrate?.(12); } catch { /* haptics are a bonus */ } }
-    wasAligned = aligned;
     let where;
     if (n.altitudeDeg <= -6) where = `The sun is down, ${cardinal(n.azimuthDeg)}`;
-    else if (aligned) where = "You're facing the sun";
+    else if (wasAligned) where = "You're facing the sun";
     else if (Math.abs(rel) >= 172) where = "The sun is right behind you";
     else where = `Turn ${Math.abs(Math.round(rel))}° to your ${rel > 0 ? "right" : "left"}`;
-    txt.innerHTML = where + small(`${altTxt} · ${cardinal(n.azimuthDeg)}`);
-    hint.textContent = aligned ? "That's where your key light is coming from." : "Turn until the sun reaches the marker at the top.";
+    setDialText(where + small(`${altTxt} · ${cardinal(n.azimuthDeg)}`),
+      calibrate || (wasAligned ? "That's where your key light is coming from." : "Turn until the sun reaches the marker at the top."));
     return;
   }
 
-  $("dialBtn").classList.remove("aligned");
-  wasAligned = false;
   const sky = `Sun in the ${cardinal(n.azimuthDeg)}` + small(altTxt);
-  if (compassState === "needsTap") {
-    txt.innerHTML = `Tap the dial to point at the sun` + small(`now ${cardinal(n.azimuthDeg)}, ${altTxt}`);
-    hint.textContent = "Your phone asks once for motion access. Tap Allow.";
-  } else if (compassState === "denied") {
-    txt.innerHTML = sky;
-    hint.innerHTML = `Motion access is off, so the dial can't turn with you. <a href="#" data-help="compass" style="color:var(--ochre)">Turn it on</a>`;
-  } else if (compassState === "noCompass") {
-    txt.innerHTML = sky;
-    hint.textContent = "A map of the sky, north at the top. On your phone the dial turns with you and points at the real sun.";
-  } else {
-    txt.innerHTML = sky;
-    hint.textContent = "";
-  }
+  if (compassState === "needsTap") setDialText(`Tap the dial to point at the sun` + small(`now ${cardinal(n.azimuthDeg)}, ${altTxt}`), "Your phone asks once for motion access. Tap Allow.");
+  else if (compassState === "denied") setDialText(sky, `Motion access is off, so the dial can't turn with you. <a href="#" data-help="compass" style="color:var(--ochre)">Turn it on</a>`);
+  else if (compassState === "noCompass") setDialText(sky, "A map of the sky, north at the top. On your phone the dial turns with you and points at the real sun.");
+  else setDialText(sky, "");
 }
+
+function renderCompass() { paintDial(); renderCompassText(); }
 
 function attachOrientation() {
   window.addEventListener("deviceorientationabsolute", handleOrientation, true);
