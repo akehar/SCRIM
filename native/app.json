@@ -14,7 +14,8 @@
       "supportsTablet": false,
       "infoPlist": {
         "NSCameraUsageDescription": "Scrim uses the camera as a viewfinder to read the light in your frame.",
-        "NSLocationWhenInUseUsageDescription": "Scrim uses your location to compute where the sun is and when your light windows open."
+        "NSLocationWhenInUseUsageDescription": "Scrim uses your location to compute where the sun is and when your light windows open.",
+        "NSMotionUsageDescription": "Scrim uses the compass so the sun dial can turn with you and point at the real sun."
       }
     },
     "android": {
