@@ -1,6 +1,7 @@
 import ARKit
 import CoreImage
 import ExpoModulesCore
+import ImageIO
 import UIKit
 
 public final class ScrimDepthModule: Module {
@@ -40,6 +41,7 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
   private static var active: LiveDepth?
   private let session = ARSession()
   private var last = Date.distantPast
+  private var encoding = false
 
   static func begin(promise: Promise) {
     guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
@@ -72,14 +74,22 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
 
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
     let now = Date()
-    guard now.timeIntervalSince(last) >= 0.3 else { return }
+    // ~12 fps: fast enough for a live preview, slow enough that JPEG/depth
+    // encoding and the WebView bridge do not back up.
+    guard now.timeIntervalSince(last) >= 0.08 else { return }
+    guard !encoding else { return }
     last = now
-    guard let depth = frame.smoothedSceneDepth ?? frame.sceneDepth else { return }
+    encoding = true
+    guard let depth = frame.smoothedSceneDepth ?? frame.sceneDepth else {
+      encoding = false
+      return
+    }
     let img = frame.capturedImage
     let dmap = depth.depthMap
     DispatchQueue.global(qos: .userInitiated).async {
+      defer { DispatchQueue.main.async { self.encoding = false } }
       do {
-        let photo = try DepthHelpers.jpegDataURL(from: img)
+        let photo = try DepthHelpers.jpegDataURL(from: img, maxSide: 720, quality: 0.62)
         let depthURL = try DepthHelpers.depthPNGDataURL(from: dmap)
         LiveDepth.latest = ["ok": true, "photo": photo, "depth": depthURL, "ts": now.timeIntervalSince1970]
       } catch {}
@@ -90,10 +100,19 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
 private enum DepthHelpers {
   static let ci = CIContext()
 
-  static func jpegDataURL(from pixelBuffer: CVPixelBuffer) throws -> String {
-    let image = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+  static func jpegDataURL(from pixelBuffer: CVPixelBuffer, maxSide: CGFloat = 1280, quality: CGFloat = 0.82) throws -> String {
+    var image = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+    let longest = max(image.extent.width, image.extent.height)
+    if longest > maxSide {
+      let scale = maxSide / longest
+      image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    }
     guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-          let data = ci.jpegRepresentation(of: image, colorSpace: cs)
+          let data = ci.jpegRepresentation(
+            of: image,
+            colorSpace: cs,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]
+          )
     else { throw NSError(domain: "Scrim", code: 1) }
     return "data:image/jpeg;base64," + data.base64EncodedString()
   }

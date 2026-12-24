@@ -250,20 +250,20 @@ function relightPrompt(brief, diagnosis, gear, kit, hasGuide, correction) {
 ${hasGuide ? "IMAGE 1 is the original frame. IMAGE 2 is a rough physics preview of the new lighting on this frame's depth. Use Image 2 ONLY as a map of where light lands, which side is brighter, how fast it falls off and where shadows sit. Never copy its blur, banding or colours; all detail and texture come from Image 1." : "The image is the original frame."}
 ${read}
 ${wants}
-${gearLine(gear, kit)}
 
 PHYSICS TO OBEY:
-- Direction: every highlight, shadow and catchlight must agree with where each source sits.
+- Direction and elevation: every highlight, shadow and catchlight must agree with where each source sits.
 - Inverse-square falloff: brightness drops with the square of distance, so surfaces near a source are brighter and the background darkens by the stated amount.
-- Source size sets shadow edges: a source that is large as seen from the subject gives soft, wrapping penumbras and broad dim speculars; a small one gives crisp shadow edges, small bright speculars and pinpoint catchlights.
-- Colour: each source tints what it lights by its Kelvin. Where sources mix, colour mixes across the surface.
-- Diffusion (silk, muslin) enlarges the apparent source and costs output. Negative fill removes bounce so the shadow side goes deeper.
+- Softness and wrap: a source that is large as seen from the subject gives soft, wrapping penumbras and broad dim speculars; a small one gives crisp shadow edges, small bright speculars and pinpoint catchlights.
+- Colour temperature: each source tints what it lights by its Kelvin. Where sources mix, colour mixes across the surface.
+- Fill and contrast: honour the stated key-to-fill ratio. Bounce opens shadows; absorbing bounce (negative fill) deepens them.
+- Diffusion enlarges the apparent source and costs output.
 - Exposure stays believable: no new clipping on skin.
 
 ABSOLUTE RULES:
-1. Every new light, stand, softbox, panel, frame, silk, reflector and flag is OFF-CAMERA. None of them may appear anywhere in the output, not even partly at an edge.
-2. Do not add, remove, move, resize or reshape any object. Any lamp, lantern or fixture ALREADY visible in Image 1 stays exactly as it is: same position, size and shape. It may glow brighter or dimmer, nothing more. Never turn it into a different fixture.
-3. "Negative fill" never means a black object in frame; it only means deeper shadows.
+1. The output contains only what is already in the original photograph. Nothing new may appear, not even partly at an edge.
+2. Do not add, remove, move, resize or reshape any object. Anything already visible in Image 1 stays exactly as it is: same position, size and shape. It may grow brighter or dimmer, nothing more.
+3. Deeper shadows are a lighting change, never a new dark object in the frame.
 4. Same framing, lens, perspective, people, faces, expressions, pose, wardrobe, props and background. Only the light changes.${correction ? `\n\nCORRECTION: ${correction}` : ""}`;
 }
 
@@ -310,16 +310,23 @@ async function renderChecked(env, data, mime, brief, diagnosis, gear, kit, guide
   const v1 = await verifyRender(env, data, mime, out.data, out.mimeType).catch(() => null);
   if (!flagged(v1)) return { render: out, retried: false };
   const correction = v1.addedGear
-    ? `A previous attempt wrongly ${v1.what ? `showed "${v1.what}"` : "painted lighting equipment into the frame or reshaped an existing fixture"}. Remove every trace of it. No equipment may be visible, and fixtures already in the original stay exactly as they are.`
+    ? `A previous attempt wrongly ${v1.what ? `showed "${v1.what}"` : "added something that was not in the original photograph"}. Remove every trace of it. The output may contain only what is already in Image 1.`
     : `A previous attempt changed the scene${v1.what ? ` ("${v1.what}")` : ""}. Keep every person and object exactly as in the original.`;
   const retry = await renderLook(env, data, mime, brief, diagnosis, gear, kit, guide, correction).catch(() => null);
-  if (!retry) return { render: out, retried: true, warning: "This take may show a lighting artefact; try Make it real again." };
+  if (!retry) {
+    return { render: null, retried: true, error: "The render added something that was not in the original frame. Try Make it real again." };
+  }
   const v2 = await verifyRender(env, data, mime, retry.data, retry.mimeType).catch(() => null);
-  return {
-    render: retry,
-    retried: true,
-    warning: flagged(v2) ? "This take may still show a lighting artefact; try Make it real again." : null,
-  };
+  if (flagged(v2)) {
+    return {
+      render: null,
+      retried: true,
+      error: v2.addedGear
+        ? "The render still showed lighting equipment in the frame. Try Make it real again."
+        : "The render still changed the scene. Try Make it real again.",
+    };
+  }
+  return { render: retry, retried: true, warning: null };
 }
 
 async function recheckRead(env, beforeData, beforeMime, afterData, afterMime, diagnosis) {
