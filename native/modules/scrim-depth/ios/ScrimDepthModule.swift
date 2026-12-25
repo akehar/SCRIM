@@ -8,8 +8,88 @@ public final class ScrimDepthModule: Module {
   public func definition() -> ModuleDefinition {
     Name("ScrimDepth")
 
+    Events("onMogeProgress")
+
     Function("isSupported") { () -> Bool in
       return ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+    }
+
+    Function("mogeSupported") { () -> Bool in
+      MoGe2Engine.shared.isSupported
+    }
+
+    Function("mogeStatus") { () -> [String: Any] in
+      MoGe2Engine.shared.status()
+    }
+
+    AsyncFunction("prepareMoge") { (promise: Promise) in
+      MoGe2Engine.shared.onProgress = { [weak self] payload in
+        self?.sendEvent("onMogeProgress", payload)
+      }
+      Task {
+        do {
+          let status = try await MoGe2Engine.shared.prepare()
+          promise.resolve(status)
+        } catch {
+          promise.reject("E_MOGE", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("estimateMoge") { (photoDataURL: String, promise: Promise) in
+      MoGe2Engine.shared.onProgress = { [weak self] payload in
+        self?.sendEvent("onMogeProgress", payload)
+      }
+      Task {
+        do {
+          let maps = try await MoGe2Engine.shared.estimate(photoDataURL: photoDataURL)
+          promise.resolve(maps)
+        } catch {
+          promise.reject("E_MOGE", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("lockFrameRelight") { (promise: Promise) in
+      MoGe2Engine.shared.onProgress = { [weak self] payload in
+        self?.sendEvent("onMogeProgress", payload)
+      }
+      DispatchQueue.main.async {
+        let finish: (String?) -> Void = { photo in
+          guard let photo else {
+            promise.reject("E_NO_FRAME", "Could not lock a camera frame.")
+            return
+          }
+          Task {
+            do {
+              var maps = try await MoGe2Engine.shared.estimate(photoDataURL: photo)
+              maps["photoDataUrl"] = photo
+              promise.resolve(maps)
+            } catch {
+              var fallback: [String: Any] = [
+                "ok": true,
+                "photoDataUrl": photo,
+                "source": "lidar",
+                "fallback": true,
+                "error": error.localizedDescription,
+              ]
+              if let depth = LiveDepth.latest?["depth"] { fallback["depthDataUrl"] = depth }
+              promise.resolve(fallback)
+            }
+          }
+        }
+        if LiveDepth.isRunning {
+          LiveDepth.captureLockedPhoto(done: finish)
+          DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if LiveDepth.pendingLock {
+              LiveDepth.cancelLock()
+              finish(LiveDepth.latestPhoto)
+            }
+          }
+        } else {
+          StillFrame.capture(done: finish)
+        }
+      }
     }
 
     AsyncFunction("captureDepthShot") { (promise: Promise) in
@@ -38,10 +118,12 @@ public final class ScrimDepthModule: Module {
 
 private final class LiveDepth: NSObject, ARSessionDelegate {
   static var latest: [String: Any]?
+  static var latestPhoto: String?
   private static var active: LiveDepth?
   private let session = ARSession()
   private var last = Date.distantPast
   private var encoding = false
+  private var lockNext: ((String?) -> Void)?
 
   static func begin(promise: Promise) {
     guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
@@ -59,6 +141,22 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
     active?.session.pause()
     active = nil
     latest = nil
+    latestPhoto = nil
+  }
+
+  static var isRunning: Bool { active != nil }
+  static var pendingLock: Bool { active?.lockNext != nil }
+
+  static func captureLockedPhoto(done: @escaping (String?) -> Void) {
+    guard let live = active else {
+      done(latestPhoto)
+      return
+    }
+    live.lockNext = done
+  }
+
+  static func cancelLock() {
+    active?.lockNext = nil
   }
 
   private func start() {
@@ -86,13 +184,24 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
     }
     let img = frame.capturedImage
     let dmap = depth.depthMap
+    let locking = lockNext
+    lockNext = nil
     DispatchQueue.global(qos: .userInitiated).async {
       defer { DispatchQueue.main.async { self.encoding = false } }
       do {
         let photo = try DepthHelpers.jpegDataURL(from: img, maxSide: 720, quality: 0.62)
         let depthURL = try DepthHelpers.depthPNGDataURL(from: dmap)
         LiveDepth.latest = ["ok": true, "photo": photo, "depth": depthURL, "ts": now.timeIntervalSince1970]
-      } catch {}
+        if let locking {
+          let hi = try DepthHelpers.jpegDataURL(from: img, maxSide: 1280, quality: 0.86)
+          LiveDepth.latestPhoto = hi
+          DispatchQueue.main.async { locking(hi) }
+        } else if LiveDepth.latestPhoto == nil {
+          LiveDepth.latestPhoto = try? DepthHelpers.jpegDataURL(from: img, maxSide: 1280, quality: 0.86)
+        }
+      } catch {
+        if let locking { DispatchQueue.main.async { locking(LiveDepth.latestPhoto) } }
+      }
     }
   }
 }
@@ -161,6 +270,48 @@ private enum DepthHelpers {
           let png = UIImage(cgImage: out).pngData()
     else { throw NSError(domain: "Scrim", code: 6) }
     return "data:image/png;base64," + png.base64EncodedString()
+  }
+}
+
+private final class StillFrame: NSObject, ARSessionDelegate {
+  private static var active: StillFrame?
+  private let session = ARSession()
+  private let done: (String?) -> Void
+  private var finished = false
+
+  static func capture(done: @escaping (String?) -> Void) {
+    guard active == nil else {
+      done(nil)
+      return
+    }
+    let shot = StillFrame(done: done)
+    active = shot
+    shot.session.delegate = shot
+    shot.session.run(ARWorldTrackingConfiguration())
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { shot.finish(nil) }
+  }
+
+  private init(done: @escaping (String?) -> Void) {
+    self.done = done
+    super.init()
+  }
+
+  func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    guard !finished else { return }
+    finished = true
+    let img = frame.capturedImage
+    session.pause()
+    DispatchQueue.global(qos: .userInitiated).async {
+      let photo = try? DepthHelpers.jpegDataURL(from: img, maxSide: 1280, quality: 0.86)
+      DispatchQueue.main.async { self.finish(photo) }
+    }
+  }
+
+  private func finish(_ photo: String?) {
+    guard active === self else { return }
+    session.pause()
+    active = nil
+    done(photo)
   }
 }
 

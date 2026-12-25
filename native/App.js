@@ -21,6 +21,10 @@ const DEPTH_SUPPORTED = (() => {
   try { return Platform.OS === "ios" && Boolean(ScrimDepth?.isSupported()); }
   catch { return false; }
 })();
+const MOGE_SUPPORTED = (() => {
+  try { return Platform.OS === "ios" && Boolean(ScrimDepth?.mogeSupported?.()); }
+  catch { return false; }
+})();
 const SCAN_SUPPORTED = (() => {
   try { return Platform.OS === "ios" && Boolean(ScrimScan?.isSupported()); }
   catch { return false; }
@@ -71,6 +75,15 @@ function Shell() {
     return () => clearTimeout(t);
   }, [failed, retry]);
 
+  useEffect(() => {
+    const sub = ScrimDepth?.addListener?.("onMogeProgress", (ev) => {
+      webRef.current?.injectJavaScript(
+        `window.__scrimMogeProgress && window.__scrimMogeProgress(${JSON.stringify(ev || {})}); true;`
+      );
+    });
+    return () => sub?.remove?.();
+  }, []);
+
   const onMessage = useCallback(async (e) => {
     let msg;
     try { msg = JSON.parse(e.nativeEvent.data); }
@@ -106,6 +119,47 @@ function Shell() {
       try {
         ScrimDepth?.stopLive();
         resolve({ id: msg.id, ok: true });
+      } catch (err) {
+        resolve({ id: msg.id, ok: false, error: String(err?.message || err) });
+      }
+    }
+
+    if (msg.type === "mogeStatus") {
+      try {
+        const status = ScrimDepth?.mogeStatus?.() || { ok: false, supported: false };
+        resolve({ id: msg.id, ok: true, ...status });
+      } catch (err) {
+        resolve({ id: msg.id, ok: false, error: String(err?.message || err) });
+      }
+    }
+
+    if (msg.type === "prepareMoge") {
+      try {
+        if (!ScrimDepth?.prepareMoge) throw new Error("HD normals need an app update.");
+        const status = await ScrimDepth.prepareMoge();
+        resolve({ id: msg.id, ok: true, ...status });
+      } catch (err) {
+        resolve({ id: msg.id, ok: false, error: String(err?.message || err) });
+      }
+    }
+
+    if (msg.type === "estimateMoge") {
+      try {
+        if (!ScrimDepth?.estimateMoge) throw new Error("HD normals need an app update.");
+        const photo = msg.payload?.photo;
+        if (!photo) throw new Error("No photo to read.");
+        const maps = await ScrimDepth.estimateMoge(photo);
+        resolve({ id: msg.id, ok: true, ...maps });
+      } catch (err) {
+        resolve({ id: msg.id, ok: false, error: String(err?.message || err) });
+      }
+    }
+
+    if (msg.type === "lockFrameRelight") {
+      try {
+        if (!ScrimDepth?.lockFrameRelight) throw new Error("Lock Frame needs an app update.");
+        const maps = await ScrimDepth.lockFrameRelight();
+        resolve({ id: msg.id, ok: true, ...maps });
       } catch (err) {
         resolve({ id: msg.id, ok: false, error: String(err?.message || err) });
       }
@@ -191,7 +245,7 @@ function Shell() {
         onError={() => setFailed(true)}
         onHttpError={(e) => { if (e.nativeEvent.statusCode >= 500) setFailed(true); }}
         onLoadEnd={() => setLoading(false)}
-        injectedJavaScriptBeforeContentLoaded={`window.__SCRIM_NATIVE__ = { platform: "ios", shell: 1, depth: ${DEPTH_SUPPORTED ? 1 : 0}, scan: ${SCAN_SUPPORTED ? 1 : 0}, meter: ${ScrimMeter ? 1 : 0}, arsun: ${ARSUN_SUPPORTED ? 1 : 0}, room: ${ROOM_SUPPORTED ? 1 : 0} }; true;`}
+        injectedJavaScriptBeforeContentLoaded={`window.__SCRIM_NATIVE__ = { platform: "ios", shell: 1, depth: ${DEPTH_SUPPORTED ? 1 : 0}, moge: ${MOGE_SUPPORTED ? 1 : 0}, scan: ${SCAN_SUPPORTED ? 1 : 0}, meter: ${ScrimMeter ? 1 : 0}, arsun: ${ARSUN_SUPPORTED ? 1 : 0}, room: ${ROOM_SUPPORTED ? 1 : 0} }; true;`}
         onMessage={onMessage}
       />
       {failed && (
