@@ -39,3 +39,11 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# MoGe-2 weights are downloaded on device or fetched locally; never commit them
+*.mlpackage/
+*.mlpackage
+*.mlmodelc/
+*.mlmodelc
+*.mlpackage.zip
+moge2_models/

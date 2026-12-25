@@ -1,14 +1,96 @@
 import ARKit
 import CoreImage
+import CoreVideo
 import ExpoModulesCore
+import ImageIO
 import UIKit
 
 public final class ScrimDepthModule: Module {
   public func definition() -> ModuleDefinition {
     Name("ScrimDepth")
 
+    Events("onMogeProgress")
+
     Function("isSupported") { () -> Bool in
       return ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+    }
+
+    Function("mogeSupported") { () -> Bool in
+      MoGe2Engine.shared.isSupported
+    }
+
+    Function("mogeStatus") { () -> [String: Any] in
+      MoGe2Engine.shared.status()
+    }
+
+    AsyncFunction("prepareMoge") { (promise: Promise) in
+      MoGe2Engine.shared.onProgress = { [weak self] payload in
+        self?.sendEvent("onMogeProgress", payload)
+      }
+      Task {
+        do {
+          let status = try await MoGe2Engine.shared.prepare()
+          promise.resolve(status)
+        } catch {
+          promise.reject("E_MOGE", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("estimateMoge") { (photoDataURL: String, promise: Promise) in
+      MoGe2Engine.shared.onProgress = { [weak self] payload in
+        self?.sendEvent("onMogeProgress", payload)
+      }
+      Task {
+        do {
+          let maps = try await MoGe2Engine.shared.estimate(photoDataURL: photoDataURL)
+          promise.resolve(maps)
+        } catch {
+          promise.reject("E_MOGE", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("lockFrameRelight") { (promise: Promise) in
+      MoGe2Engine.shared.onProgress = { [weak self] payload in
+        self?.sendEvent("onMogeProgress", payload)
+      }
+      DispatchQueue.main.async {
+        let finish: (String?) -> Void = { photo in
+          guard let photo else {
+            promise.reject("E_NO_FRAME", "Could not lock a camera frame.")
+            return
+          }
+          Task {
+            do {
+              var maps = try await MoGe2Engine.shared.estimate(photoDataURL: photo)
+              maps["photoDataUrl"] = photo
+              promise.resolve(maps)
+            } catch {
+              var fallback: [String: Any] = [
+                "ok": true,
+                "photoDataUrl": photo,
+                "source": "lidar",
+                "fallback": true,
+                "error": error.localizedDescription,
+              ]
+              if let depth = LiveDepth.latest?["depth"] { fallback["depthDataUrl"] = depth }
+              promise.resolve(fallback)
+            }
+          }
+        }
+        if LiveDepth.isRunning {
+          LiveDepth.captureLockedPhoto(done: finish)
+          DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if LiveDepth.pendingLock {
+              LiveDepth.cancelLock()
+              finish(LiveDepth.latestPhoto)
+            }
+          }
+        } else {
+          StillFrame.capture(done: finish)
+        }
+      }
     }
 
     AsyncFunction("captureDepthShot") { (promise: Promise) in
@@ -37,9 +119,12 @@ public final class ScrimDepthModule: Module {
 
 private final class LiveDepth: NSObject, ARSessionDelegate {
   static var latest: [String: Any]?
+  static var latestPhoto: String?
   private static var active: LiveDepth?
   private let session = ARSession()
   private var last = Date.distantPast
+  private var encoding = false
+  private var lockNext: ((String?) -> Void)?
 
   static func begin(promise: Promise) {
     guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else {
@@ -57,6 +142,22 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
     active?.session.pause()
     active = nil
     latest = nil
+    latestPhoto = nil
+  }
+
+  static var isRunning: Bool { active != nil }
+  static var pendingLock: Bool { active?.lockNext != nil }
+
+  static func captureLockedPhoto(done: @escaping (String?) -> Void) {
+    guard let live = active else {
+      done(latestPhoto)
+      return
+    }
+    live.lockNext = done
+  }
+
+  static func cancelLock() {
+    active?.lockNext = nil
   }
 
   private func start() {
@@ -72,17 +173,36 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
 
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
     let now = Date()
-    guard now.timeIntervalSince(last) >= 0.3 else { return }
+    // ~12 fps: fast enough for a live preview, slow enough that JPEG/depth
+    // encoding and the WebView bridge do not back up.
+    guard now.timeIntervalSince(last) >= 0.08 else { return }
+    guard !encoding else { return }
     last = now
-    guard let depth = frame.smoothedSceneDepth ?? frame.sceneDepth else { return }
+    encoding = true
+    guard let depth = frame.smoothedSceneDepth ?? frame.sceneDepth else {
+      encoding = false
+      return
+    }
     let img = frame.capturedImage
     let dmap = depth.depthMap
+    let locking = lockNext
+    lockNext = nil
     DispatchQueue.global(qos: .userInitiated).async {
+      defer { DispatchQueue.main.async { self.encoding = false } }
       do {
-        let photo = try DepthHelpers.jpegDataURL(from: img)
+        let photo = try DepthHelpers.jpegDataURL(from: img, maxSide: 720, quality: 0.62)
         let depthURL = try DepthHelpers.depthPNGDataURL(from: dmap)
         LiveDepth.latest = ["ok": true, "photo": photo, "depth": depthURL, "ts": now.timeIntervalSince1970]
-      } catch {}
+        if let locking {
+          let hi = try DepthHelpers.jpegDataURL(from: img, maxSide: 1280, quality: 0.86)
+          LiveDepth.latestPhoto = hi
+          DispatchQueue.main.async { locking(hi) }
+        } else if LiveDepth.latestPhoto == nil {
+          LiveDepth.latestPhoto = try? DepthHelpers.jpegDataURL(from: img, maxSide: 1280, quality: 0.86)
+        }
+      } catch {
+        if let locking { DispatchQueue.main.async { locking(LiveDepth.latestPhoto) } }
+      }
     }
   }
 }
@@ -90,10 +210,19 @@ private final class LiveDepth: NSObject, ARSessionDelegate {
 private enum DepthHelpers {
   static let ci = CIContext()
 
-  static func jpegDataURL(from pixelBuffer: CVPixelBuffer) throws -> String {
-    let image = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+  static func jpegDataURL(from pixelBuffer: CVPixelBuffer, maxSide: CGFloat = 1280, quality: CGFloat = 0.82) throws -> String {
+    var image = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+    let longest = max(image.extent.width, image.extent.height)
+    if longest > maxSide {
+      let scale = maxSide / longest
+      image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    }
     guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-          let data = ci.jpegRepresentation(of: image, colorSpace: cs)
+          let data = ci.jpegRepresentation(
+            of: image,
+            colorSpace: cs,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]
+          )
     else { throw NSError(domain: "Scrim", code: 1) }
     return "data:image/jpeg;base64," + data.base64EncodedString()
   }
@@ -121,12 +250,20 @@ private enum DepthHelpers {
     let lo = finite[Int(Float(finite.count - 1) * 0.02)]
     let hi = finite[Int(Float(finite.count - 1) * 0.98)]
     let span = max(hi - lo, 1e-6)
-    var gray = [UInt8](repeating: 0, count: w * h)
+    // 16-bit depth packed into RG. 8-bit grayscale turned a sloped wall into
+    // discrete contours, and the relight shader lit those steps as zebra stripes.
+    var rgba = [UInt8](repeating: 0, count: w * h * 4)
     for i in 0..<(w * h) {
-      gray[i] = UInt8(max(0, min(255, (disp[i] - lo) / span * 255)))
+      let n = UInt16(max(0, min(65535, Int(((disp[i] - lo) / span) * 65535.0))))
+      rgba[i * 4] = UInt8(n >> 8)
+      rgba[i * 4 + 1] = UInt8(n & 255)
+      rgba[i * 4 + 2] = 0
+      rgba[i * 4 + 3] = 255
     }
-    guard let gs = CGColorSpace(name: CGColorSpace.linearGray),
-          let ctx = gray.withUnsafeMutableBytes({ CGContext(data: $0.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: gs, bitmapInfo: CGImageAlphaInfo.none.rawValue) }),
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = rgba.withUnsafeMutableBytes({
+            CGContext(data: $0.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+          }),
           let cg = ctx.makeImage()
     else { throw NSError(domain: "Scrim", code: 5) }
     let rot = CIImage(cgImage: cg).oriented(.right)
@@ -134,6 +271,48 @@ private enum DepthHelpers {
           let png = UIImage(cgImage: out).pngData()
     else { throw NSError(domain: "Scrim", code: 6) }
     return "data:image/png;base64," + png.base64EncodedString()
+  }
+}
+
+private final class StillFrame: NSObject, ARSessionDelegate {
+  private static var active: StillFrame?
+  private let session = ARSession()
+  private let done: (String?) -> Void
+  private var finished = false
+
+  static func capture(done: @escaping (String?) -> Void) {
+    guard active == nil else {
+      done(nil)
+      return
+    }
+    let shot = StillFrame(done: done)
+    active = shot
+    shot.session.delegate = shot
+    shot.session.run(ARWorldTrackingConfiguration())
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { shot.finish(nil) }
+  }
+
+  private init(done: @escaping (String?) -> Void) {
+    self.done = done
+    super.init()
+  }
+
+  func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    guard !finished else { return }
+    finished = true
+    let img = frame.capturedImage
+    session.pause()
+    DispatchQueue.global(qos: .userInitiated).async {
+      let photo = try? DepthHelpers.jpegDataURL(from: img, maxSide: 1280, quality: 0.86)
+      DispatchQueue.main.async { self.finish(photo) }
+    }
+  }
+
+  private func finish(_ photo: String?) {
+    guard Self.active === self else { return }
+    session.pause()
+    Self.active = nil
+    done(photo)
   }
 }
 

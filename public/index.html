@@ -189,16 +189,18 @@
     -webkit-tap-highlight-color: transparent; color: inherit;
   }
   .dialbtn:focus-visible { outline: 2px solid var(--ochre); outline-offset: 6px; }
-  .dial { display: block; width: 100%; height: 100%; transition: filter 0.4s ease; }
+  .dial { display: block; width: 100%; height: 100%; }
   .dialpulse { position: absolute; inset: 0; border-radius: 50%; pointer-events: none; }
   .dialbtn.needstap .dialpulse { animation: dialPulse 1.9s ease-out infinite; }
   @keyframes dialPulse {
     0% { box-shadow: 0 0 0 0 rgba(232,163,61,0.45); }
     100% { box-shadow: 0 0 0 18px rgba(232,163,61,0); }
   }
-  .dialbtn.aligned .dial { filter: drop-shadow(0 0 16px rgba(232,163,61,0.65)); }
-  /* view-box origin: 60px 60px is the dial's centre in SVG units */
-  .dial .needle, .dial .dialcard { transform-origin: 60px 60px; transition: transform 0.35s ease-out, opacity 0.3s ease; }
+  .dialbtn { transition: box-shadow 0.35s ease; }
+  .dialbtn.aligned { box-shadow: 0 0 0 2px rgba(232,163,61,0.85), 0 0 30px rgba(232,163,61,0.5); }
+  /* rotation is driven frame by frame from script (SVG transform attribute);
+     a CSS transition here would fight it */
+  .dial .needle { transition: opacity 0.3s ease; }
   .compasstext { font-size: 20px; line-height: 1.3; margin-top: 6px; }
   .compasstext small { display: block; color: var(--muted); font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; margin-top: 4px; }
 
@@ -811,22 +813,35 @@
         <button class="cmode" role="tab" data-cmode="meter" aria-selected="false" type="button">Meter</button>
       </div>
       <p class="dialhint" id="dialHint">One shot: the read, a rig you can shape, a photo of every take</p>
-      <div class="card" id="liveLightCard" style="display:none">
+      <div class="card" id="liveLightCard" style="display:none;padding-bottom:78px">
         <h2 style="color:var(--ochre)">Live Light</h2>
-        <p class="hint" style="margin:0 0 10px">LiDAR is available on this device. See a virtual key light fall on the real scene in front of you. Drag the phone, adjust intensity, hold to compare with the original.</p>
-        <div class="actions" style="grid-template-columns:1fr">
+        <p class="hint" style="margin:0 0 10px">Lock a frame, then drag a 3D key across the real photograph. HD normals come from MoGe-2 when they are on the phone; otherwise the preview falls back to LiDAR depth.</p>
+        <p class="hint" id="liveGeoBadge" style="margin:0 0 8px">LiDAR Depth</p>
+        <div class="actions" id="liveStartRow" style="grid-template-columns:1fr">
           <button class="btn primary" id="startLiveLight" type="button">Start Live Light</button>
+          <button class="btn" id="downloadHdNormals" type="button">Download HD Normals (184 MB)</button>
+          <button class="btn primary" id="lockFrameRelight" type="button">Lock Frame &amp; Relight</button>
         </div>
         <p class="status" id="liveStatus"></p>
         <div id="liveStudio" style="display:none;margin-top:10px">
-          <canvas id="liveCanvas" style="width:100%;max-height:60vh;border-radius:12px;background:#111;display:block"></canvas>
+          <canvas id="liveCanvas" style="width:100%;max-height:60vh;border-radius:12px;background:#111;display:block;touch-action:none"></canvas>
+          <p class="hint" id="liveCaption" style="margin:8px 72px 0 0">Drag on the picture to move the key. Intensity, softness, and Kelvin shape the locked frame.</p>
           <div class="actions" style="grid-template-columns:1fr 1fr;margin-top:8px">
-            <button class="btn" id="stopLiveLight" type="button">Stop</button>
+            <button class="btn" id="stopLiveLight" type="button">Stop Live Light</button>
             <button class="btn" id="holdCompare" type="button">Hold to compare</button>
           </div>
           <label style="display:block;margin-top:10px;font-size:12px;color:var(--muted)">Key intensity
             <input id="liveInt" type="range" min="0.2" max="1.8" step="0.05" value="1" style="width:100%">
           </label>
+          <label style="display:block;margin-top:8px;font-size:12px;color:var(--muted)">Softness / spread
+            <input id="liveSoft" type="range" min="0.08" max="0.85" step="0.01" value="0.28" style="width:100%">
+          </label>
+          <label style="display:block;margin-top:8px;font-size:12px;color:var(--muted)">Kelvin · <span id="liveKelvinLabel">4200K</span>
+            <input id="liveKelvin" type="range" min="2800" max="6500" step="50" value="4200" style="width:100%">
+          </label>
+          <div class="actions" style="grid-template-columns:1fr;margin-top:10px">
+            <button class="btn primary" id="liveRender" type="button">Render</button>
+          </div>
         </div>
       </div>
 
@@ -874,6 +889,10 @@
           <h2 style="color:var(--ochre)">Light it</h2>
           <p class="hint" id="rigNote" style="margin:0 0 8px;color:var(--gold)"></p>
           <p class="status" id="studioBootStatus"></p>
+          <div class="actions" id="studioHdRow" style="grid-template-columns:1fr;margin:0 0 8px">
+            <button class="btn" id="studioHdNormals" type="button">Download HD Normals (184 MB)</button>
+          </div>
+          <p class="hint" id="studioGeoBadge" style="margin:0 0 8px">LiDAR Depth</p>
           <div id="studio" style="display:none">
             <div class="stage" id="stage">
               <canvas id="glc"></canvas>
@@ -1516,22 +1535,46 @@ function renderWhen() {
 
 let compassOn = false;            // live heading events are arriving
 let compassState = "waiting";     // waiting | needsTap | active | noCompass | denied
-let smoothHeading = null;
 let wasAligned = false;
-const dialAngle = { needle: 0, card: 0 }; // unwrapped degrees
+let compassAcc = null;            // iOS: ± degrees; large means it needs calibrating
 
 const compassNeedsPermission = () =>
   typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function";
 const cardinal = (deg) => ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round((((deg % 360) + 360) % 360) / 45) % 8];
 const wrap180 = (d) => ((d % 360) + 540) % 360 - 180;
 
-// Turn by the SHORTEST path. The transition animates the raw number, so
-// stepping 359° → 1° as the sun crosses the top used to whip the needle
-// 358° the long way round. Keeping the angle unwrapped makes it a 2° nudge.
-function turnTo(key, el, target) {
-  dialAngle[key] += wrap180(target - dialAngle[key]);
-  el.style.transform = `rotate(${dialAngle[key]}deg)`;
+/* Motion. Readings arrive ~60 times a second and are noisy, so they only
+   set a TARGET. One animation loop eases the shown heading toward it at the
+   screen's refresh rate, frame-rate independent and always the short way
+   round. No CSS transitions: a transition restarted 60 times a second never
+   finishes, which is what made the needle lurch and lag. */
+let targetHeading = null;
+let shownHeading = null;
+let dialRaf = 0, dialLastT = 0, dialTextAt = 0;
+const DIAL_TAU_MS = 110; // ~0.1 s to close most of a gap: steady, never sluggish
+
+function startDialLoop() { if (!dialRaf) { dialLastT = 0; dialRaf = requestAnimationFrame(dialFrame); } }
+function stopDialLoop() { cancelAnimationFrame(dialRaf); dialRaf = 0; }
+
+function dialFrame(t) {
+  dialRaf = requestAnimationFrame(dialFrame);
+  if (targetHeading == null) return;
+  const dt = dialLastT ? Math.min(100, t - dialLastT) : 16;
+  dialLastT = t;
+  if (shownHeading == null) shownHeading = targetHeading;
+  const gap = wrap180(targetHeading - shownHeading);
+  if (Math.abs(gap) > 0.01) {
+    shownHeading = (shownHeading + gap * (1 - Math.exp(-dt / DIAL_TAU_MS)) + 360) % 360;
+    heading = shownHeading;
+    paintDial();
+    if (stream) drawARStrip();
+  }
+  if (t - dialTextAt > 160) { dialTextAt = t; renderCompassText(); }
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopDialLoop();
+  else if (compassOn) startDialLoop();
+});
 
 function setCompassState(s) {
   compassState = s;
@@ -1546,79 +1589,98 @@ function setCompassState(s) {
 
 function handleOrientation(e) {
   let h = null;
-  if (typeof e.webkitCompassHeading === "number") h = e.webkitCompassHeading;
-  else if (e.absolute && typeof e.alpha === "number") h = (360 - e.alpha) % 360;
-  if (h == null) return;
-  // low-pass with wraparound: magnetometer noise no longer makes it shiver
-  smoothHeading = smoothHeading == null ? h : (smoothHeading + wrap180(h - smoothHeading) * 0.2 + 360) % 360;
-  heading = smoothHeading;
-  if (!compassOn) { compassOn = true; setCompassState("active"); }
-  else renderCompass();
-  drawARStrip();
+  if (typeof e.webkitCompassHeading === "number") {
+    // iOS reports -1 while the compass is uncalibrated: that is not a heading
+    if (e.webkitCompassHeading >= 0 && e.webkitCompassHeading <= 360) h = e.webkitCompassHeading;
+    compassAcc = typeof e.webkitCompassAccuracy === "number" && e.webkitCompassAccuracy >= 0 ? e.webkitCompassAccuracy : null;
+  } else if (e.absolute && typeof e.alpha === "number") {
+    h = (360 - e.alpha) % 360;
+  }
+  if (h == null || !Number.isFinite(h)) return;
+  targetHeading = h % 360;
+  if (!compassOn) {
+    compassOn = true;
+    // swing in from the north-up sky map to where you actually face
+    shownHeading = 0;
+    heading = 0;
+    setCompassState("active");
+  }
+  startDialLoop();
 }
 
-function renderCompass() {
-  const needle = $("needle"), card = $("dialCard"), txt = $("compassTxt"), hint = $("compassHint");
+const setRot = (el, deg) => el.setAttribute("transform", `rotate(${deg.toFixed(2)} 60 60)`);
+
+// geometry only: cheap enough to run every frame
+function paintDial() {
+  const needle = $("needle"), card = $("dialCard");
   const live = compassState === "active" && heading != null;
   const up = live ? heading : 0; // top of the dial: where you face, or north
-  turnTo("card", card, -up);
+  setRot(card, -up);
+  if (!sun) { needle.setAttribute("opacity", "0"); setAligned(false); return; }
+  const n = sun.now;
+  needle.setAttribute("opacity", n.altitudeDeg > -6 ? "1" : "0.35");
+  setRot(needle, n.azimuthDeg - up);
+  if (live && n.altitudeDeg > -6) {
+    const off = Math.abs(wrap180(n.azimuthDeg - heading));
+    // lock on inside 6°, let go past 10°: the glow can't flicker at the edge
+    setAligned(wasAligned ? off <= 10 : off <= 6);
+  } else {
+    setAligned(false);
+  }
+}
+
+function setAligned(on) {
+  if (on === wasAligned) return;
+  wasAligned = on;
+  $("dialBtn").classList.toggle("aligned", on);
+  if (on) { try { navigator.vibrate?.(12); } catch { /* haptics are a bonus */ } }
+}
+
+// words: a few times a second at most, and only touched when they change
+let dialLastTxt = null, dialLastHint = null;
+function setDialText(txtHtml, hintHtml) {
+  if (txtHtml !== dialLastTxt) { $("compassTxt").innerHTML = txtHtml; dialLastTxt = txtHtml; }
+  if (hintHtml !== dialLastHint) { $("compassHint").innerHTML = hintHtml; dialLastHint = hintHtml; }
+}
+
+function renderCompassText() {
+  const live = compassState === "active" && heading != null;
   const small = (t) => `<small>${t}</small>`;
+  const calibrate = live && compassAcc != null && compassAcc > 25
+    ? `The compass is unsure (±${Math.round(compassAcc)}°). Wave the phone in a figure 8 to calibrate it.`
+    : null;
 
   if (!sun) {
-    needle.setAttribute("opacity", "0");
-    $("dialBtn").classList.remove("aligned");
-    if (live) {
-      txt.innerHTML = `Facing ${Math.round(heading)}° ${cardinal(heading)}` + small("north is the N on the dial");
-      hint.textContent = "Set your location and the sun joins the dial.";
-    } else if (compassState === "needsTap") {
-      txt.textContent = "Tap the dial to wake the compass";
-      hint.textContent = "Set your location too, and it will point at the sun.";
-    } else {
-      txt.textContent = "Set your location to find the sun";
-      hint.textContent = "";
-    }
+    if (live) setDialText(`Facing ${Math.round(heading)}° ${cardinal(heading)}` + small("north is the N on the dial"), calibrate || "Set your location and the sun joins the dial.");
+    else if (compassState === "needsTap") setDialText("Tap the dial to wake the compass", "Set your location too, and it will point at the sun.");
+    else setDialText("Set your location to find the sun", "");
     return;
   }
 
   const n = sun.now;
   const altTxt = n.altitudeDeg > 0 ? `${n.altitudeDeg}° above the horizon`
     : n.altitudeDeg > -6 ? "just below the horizon" : "below the horizon tonight";
-  needle.setAttribute("opacity", n.altitudeDeg > -6 ? "1" : "0.35");
-  turnTo("needle", needle, n.azimuthDeg - up);
 
   if (live) {
     const rel = wrap180(n.azimuthDeg - heading);
-    const aligned = Math.abs(rel) <= 8 && n.altitudeDeg > -6;
-    $("dialBtn").classList.toggle("aligned", aligned);
-    if (aligned && !wasAligned) { try { navigator.vibrate?.(12); } catch { /* haptics are a bonus */ } }
-    wasAligned = aligned;
     let where;
     if (n.altitudeDeg <= -6) where = `The sun is down, ${cardinal(n.azimuthDeg)}`;
-    else if (aligned) where = "You're facing the sun";
+    else if (wasAligned) where = "You're facing the sun";
     else if (Math.abs(rel) >= 172) where = "The sun is right behind you";
     else where = `Turn ${Math.abs(Math.round(rel))}° to your ${rel > 0 ? "right" : "left"}`;
-    txt.innerHTML = where + small(`${altTxt} · ${cardinal(n.azimuthDeg)}`);
-    hint.textContent = aligned ? "That's where your key light is coming from." : "Turn until the sun reaches the marker at the top.";
+    setDialText(where + small(`${altTxt} · ${cardinal(n.azimuthDeg)}`),
+      calibrate || (wasAligned ? "That's where your key light is coming from." : "Turn until the sun reaches the marker at the top."));
     return;
   }
 
-  $("dialBtn").classList.remove("aligned");
-  wasAligned = false;
   const sky = `Sun in the ${cardinal(n.azimuthDeg)}` + small(altTxt);
-  if (compassState === "needsTap") {
-    txt.innerHTML = `Tap the dial to point at the sun` + small(`now ${cardinal(n.azimuthDeg)}, ${altTxt}`);
-    hint.textContent = "Your phone asks once for motion access. Tap Allow.";
-  } else if (compassState === "denied") {
-    txt.innerHTML = sky;
-    hint.innerHTML = `Motion access is off, so the dial can't turn with you. <a href="#" data-help="compass" style="color:var(--ochre)">Turn it on</a>`;
-  } else if (compassState === "noCompass") {
-    txt.innerHTML = sky;
-    hint.textContent = "A map of the sky, north at the top. On your phone the dial turns with you and points at the real sun.";
-  } else {
-    txt.innerHTML = sky;
-    hint.textContent = "";
-  }
+  if (compassState === "needsTap") setDialText(`Tap the dial to point at the sun` + small(`now ${cardinal(n.azimuthDeg)}, ${altTxt}`), "Your phone asks once for motion access. Tap Allow.");
+  else if (compassState === "denied") setDialText(sky, `Motion access is off, so the dial can't turn with you. <a href="#" data-help="compass" style="color:var(--ochre)">Turn it on</a>`);
+  else if (compassState === "noCompass") setDialText(sky, "A map of the sky, north at the top. On your phone the dial turns with you and points at the real sun.");
+  else setDialText(sky, "");
 }
+
+function renderCompass() { paintDial(); renderCompassText(); }
 
 function attachOrientation() {
   window.addEventListener("deviceorientationabsolute", handleOrientation, true);
@@ -2785,8 +2847,8 @@ $("chatInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.p
 
 const studio = {
   frame: null, depth: null, gl: null, prog: null, tex: {}, lights: [],
-  ambient: 0.55, shadow: 0.45, sel: 0, selType: "light", gsel: 0, panels: [],
-  dirty: false, holding: false, fc: false, clayPin: false, clayAuto: false, sunEl: null, sceneK: null,
+  ambient: 0.42, shadow: 0.62, sel: 0, selType: "light", gsel: 0, panels: [], hasNormal: false, geoSource: "lidar",
+  dirty: false, holding: false, fc: false, clayPin: false, sunEl: null, sceneK: null,
 };
 const LIGHT_ROLES = ["Key", "Fill", "Rim"];
 // brief describes the EFFECT on the light only · naming the fabric makes the
@@ -2848,9 +2910,10 @@ void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
 
 const FS = `precision mediump float;
 varying vec2 vUv;
-uniform sampler2D uPhoto, uDepth, uMask;
+uniform sampler2D uPhoto, uDepth, uMask, uNormal;
 uniform vec2 uRes;
-uniform float uAmbient, uShadow, uFC, uClay, uSunOn, uSunWrap;
+uniform vec2 uDepthRes;
+uniform float uAmbient, uShadow, uFC, uClay, uSunOn, uSunWrap, uHasNormal;
 uniform vec3 uSunDir, uSunCol;
 uniform int uCount;
 uniform vec3 uLpos[3];
@@ -2862,43 +2925,137 @@ uniform vec3 uGrip[2];      // x, y, radius (uv space)
 uniform float uGripType[2]; // 0 none, 1 china silk, 2 muslin, 3 negative fill
 uniform float uGripStr[2];
 
-float dlum(vec2 uv) { return dot(texture2D(uDepth, uv).rgb, vec3(0.299, 0.587, 0.114)); }
+float decodeDepth(vec4 t) {
+  // LiDAR maps arrive as 16-bit RG packed PNG with blue left at 0.
+  // Studio model depth is grayscale, so R≈G≈B.
+  if (t.b < 0.002 && (t.r > 0.002 || t.g > 0.002)) return (t.r * 65280.0 + t.g * 255.0) / 65535.0;
+  return t.r;
+}
+float rawDepthTexel(vec2 texel) {
+  vec2 uv = (clamp(texel, vec2(0.0), uDepthRes - 1.0) + 0.5) / uDepthRes;
+  return decodeDepth(texture2D(uDepth, uv));
+}
+// Software bilinear on unpacked 16-bit samples. Hardware LINEAR would blend
+// the high/low bytes and corrupt depth; NEAREST alone leaves blocky silhouettes.
+float dlum(vec2 uv) {
+  vec2 p = uv * uDepthRes - 0.5;
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  float d00 = rawDepthTexel(i);
+  float d10 = rawDepthTexel(i + vec2(1.0, 0.0));
+  float d01 = rawDepthTexel(i + vec2(0.0, 1.0));
+  float d11 = rawDepthTexel(i + vec2(1.0, 1.0));
+  float dmin = min(min(d00, d10), min(d01, d11));
+  float dmax = max(max(d00, d10), max(d01, d11));
+  if (dmax - dmin > 0.07) {
+    // Depth jump: stay on the nearest surface instead of blending a halo.
+    vec2 n = floor(uv * uDepthRes);
+    return rawDepthTexel(n);
+  }
+  return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+}
 vec3 toLin(vec3 c) { return pow(c, vec3(2.2)); }
 vec3 toSRGB(vec3 c) { return pow(max(c, 0.0), vec3(1.0 / 2.2)); }
 vec3 aces(vec3 x) { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 
+// RGB-guided joint bilateral: low-res LiDAR depth is pulled onto photo edges
+// so faces, jawlines and furniture keep crisp normals instead of blobs.
+float jointDepth(vec2 uv) {
+  vec3 guide = texture2D(uPhoto, uv).rgb;
+  vec2 step = 2.4 / uRes;
+  float acc = 0.0;
+  float wacc = 0.0;
+  for (int j = -2; j <= 2; j++) {
+    for (int i = -2; i <= 2; i++) {
+      vec2 o = vec2(float(i), float(j));
+      vec2 suv = clamp(uv + o * step, 0.0, 1.0);
+      float d = dlum(suv);
+      vec3 c = texture2D(uPhoto, suv).rgb;
+      float spat = exp(-dot(o, o) / 6.5);
+      vec3 dc = c - guide;
+      float range = exp(-dot(dc, dc) / 0.035);
+      float jump = abs(d - dlum(uv)) > 0.07 ? 0.0 : 1.0;
+      float w = spat * range * jump;
+      acc += d * w;
+      wacc += w;
+    }
+  }
+  return acc / max(wacc, 1e-4);
+}
+
+float guidedDepth(vec2 uv, float d0, vec3 guide) {
+  float nd = dlum(uv);
+  // A foreground/background jump is not a surface slope.
+  if (abs(nd - d0) > 0.055) return d0;
+  vec3 c = texture2D(uPhoto, uv).rgb;
+  vec3 dc = c - guide;
+  float w = exp(-dot(dc, dc) / 0.04);
+  return mix(d0, nd, w);
+}
+
+vec3 sampleNormal(vec2 uv) {
+  vec3 n = texture2D(uNormal, uv).rgb * 2.0 - 1.0;
+  // MoGe-2 stores OpenCV camera normals: +x right, +y down, +z forward.
+  // The preview lights in y-up, z-toward-camera space.
+  n = vec3(n.x, -n.y, -n.z);
+  if (n.z < 0.0) n = -n;
+  float len = length(n);
+  return len > 1e-4 ? n / len : vec3(0.0, 0.0, 1.0);
+}
+
 void main() {
+  // Hold to compare: show the locked photograph with no relight pass.
+  if (uAmbient > 0.99 && uCount == 0 && uSunOn < 0.5 && uClay < 0.5 && uFC < 0.5) {
+    gl_FragColor = texture2D(uPhoto, vUv);
+    return;
+  }
   vec3 albedo = toLin(texture2D(uPhoto, vUv).rgb);
-  float d = dlum(vUv);
+  float d = jointDepth(vUv);
   if (uClay > 0.5) {
-    // clay: neutral surface + depth contour lines, so light and shadow read pure
+    // clay: optional opt-in view so light and shadow can be judged on a neutral surface
     float band = abs(fract(d * 22.0) - 0.5) * 2.0;
     float line = 1.0 - smoothstep(0.85, 0.97, band) * 0.35;
     albedo = vec3(0.34) * line;
   }
   vec2 px = 1.0 / uRes;
+  vec3 guide = texture2D(uPhoto, vUv).rgb;
 
-  // Sobel normals: far less noise than central differences on model depth maps
-  float tl = dlum(vUv + vec2(-px.x,  px.y)), tc = dlum(vUv + vec2(0.0,  px.y)), tr = dlum(vUv + vec2(px.x,  px.y));
-  float ml = dlum(vUv + vec2(-px.x,  0.0)),                                     mr = dlum(vUv + vec2(px.x,  0.0));
-  float bl = dlum(vUv + vec2(-px.x, -px.y)), bc = dlum(vUv + vec2(0.0, -px.y)), br = dlum(vUv + vec2(px.x, -px.y));
-  float gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
-  float gy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
-  vec3 N = normalize(vec3(-gx * 2.2, -gy * 2.2, 1.0));
+  vec3 N;
+  if (uHasNormal > 0.5) {
+    N = sampleNormal(vUv);
+  } else {
+    // Neighbour depth follows the photo: across a colour edge the sample stays
+    // on this surface, so the normal snaps to jawlines and furniture instead of
+    // smearing over the low-res LiDAR grid.
+    vec2 npx = px * 3.2; // wide derivative so 8-bit/LiDAR steps do not become zebra normals
+    float tl = guidedDepth(vUv + vec2(-npx.x,  npx.y), d, guide), tc = guidedDepth(vUv + vec2(0.0,  npx.y), d, guide), tr = guidedDepth(vUv + vec2(npx.x,  npx.y), d, guide);
+    float ml = guidedDepth(vUv + vec2(-npx.x,  0.0), d, guide),                                                      mr = guidedDepth(vUv + vec2(npx.x,  0.0), d, guide);
+    float bl = guidedDepth(vUv + vec2(-npx.x, -npx.y), d, guide), bc = guidedDepth(vUv + vec2(0.0, -npx.y), d, guide), br = guidedDepth(vUv + vec2(npx.x, -npx.y), d, guide);
+    float gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    float gy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
+    N = normalize(vec3(-gx * 3.4, -gy * 3.4, 1.0));
+  }
   vec3 P = vec3(vUv, d * 0.55);
   vec3 V = vec3(0.0, 0.0, 1.0);
 
-  // depth AO: nearer neighbours occlude ambient, so crevices darken first
+  // depth AO on the same surface only. A nearer foreground neighbour is a
+  // silhouette, not a crevice, and must not draw a dark ring.
   float occN = 0.0;
   float aoR = 7.0;
-  if (dlum(vUv + vec2( px.x,  0.0)  * aoR) > d + 0.02) occN += 1.0;
-  if (dlum(vUv + vec2(-px.x,  0.0)  * aoR) > d + 0.02) occN += 1.0;
-  if (dlum(vUv + vec2( 0.0,  px.y)  * aoR) > d + 0.02) occN += 1.0;
-  if (dlum(vUv + vec2( 0.0, -px.y)  * aoR) > d + 0.02) occN += 1.0;
-  if (dlum(vUv + vec2( px.x,  px.y) * aoR * 0.7) > d + 0.02) occN += 1.0;
-  if (dlum(vUv + vec2(-px.x, -px.y) * aoR * 0.7) > d + 0.02) occN += 1.0;
-  float ao = 1.0 - (occN / 6.0) * 0.45;
+  float n0 = dlum(vUv + vec2( px.x,  0.0)  * aoR);
+  float n1 = dlum(vUv + vec2(-px.x,  0.0)  * aoR);
+  float n2 = dlum(vUv + vec2( 0.0,  px.y)  * aoR);
+  float n3 = dlum(vUv + vec2( 0.0, -px.y)  * aoR);
+  float n4 = dlum(vUv + vec2( px.x,  px.y) * aoR * 0.7);
+  float n5 = dlum(vUv + vec2(-px.x, -px.y) * aoR * 0.7);
+  if (n0 > d + 0.015 && n0 < d + 0.06) occN += 1.0;
+  if (n1 > d + 0.015 && n1 < d + 0.06) occN += 1.0;
+  if (n2 > d + 0.015 && n2 < d + 0.06) occN += 1.0;
+  if (n3 > d + 0.015 && n3 < d + 0.06) occN += 1.0;
+  if (n4 > d + 0.015 && n4 < d + 0.06) occN += 1.0;
+  if (n5 > d + 0.015 && n5 < d + 0.06) occN += 1.0;
+  float ao = 1.0 - (occN / 6.0) * 0.38;
 
   // grip influence at this pixel: silk/muslin soften, negative fill subtracts
   float silkG = 0.0, musG = 0.0, negG = 0.0;
@@ -2911,55 +3068,82 @@ void main() {
   }
   float softG = clamp(silkG * 0.7 + musG, 0.0, 1.0);
 
-  vec3 acc;
+  // Existing-light fill stays neutral. Key colour is applied only where the key strikes.
+  vec3 acc = albedo * uAmbient * ao;
   if (uSunOn > 0.5) {
-    // the existing light is the actual sun: directional, weather-softened, kelvin-true
     float sd = clamp((dot(N, uSunDir) + uSunWrap) / (1.0 + uSunWrap), 0.0, 1.0);
-    acc = albedo * uAmbient * ao * (vec3(0.4) + toLin(uSunCol) * sd * 1.15);
-  } else {
-    acc = albedo * uAmbient * ao;
+    acc += albedo * toLin(uSunCol) * sd * 0.55 * ao;
   }
 
+  float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
   for (int i = 0; i < 3; i++) {
     if (i >= uCount) break;
     vec3 Lv = uLpos[i] - P;
     float dist = length(Lv);
     vec3 L = normalize(Lv);
-    float w = uLwrap[i] + softG * 1.4;   // diffusion grows the apparent source
+    float w = min(uLwrap[i] + softG * 0.7, 0.72);
     float srcSize = clamp((w - 0.1) / 1.3, 0.0, 1.0);
-    float diff = clamp((dot(N, L) + w) / (1.0 + w), 0.0, 1.0);
-    // bigger apparent sources fall off more gently near the source
-    float r = 0.55 + srcSize * 0.45;
+    float ndotl = dot(N, L);
+    float diff = clamp((ndotl + w * 0.42) / (1.0 + w * 0.42), 0.0, 1.0);
+    diff = diff * diff * (0.28 + 0.72 * diff);
+    // inverse-square plus a soft cone so the key falls off across the frame
+    float r = 0.34 + srcSize * 0.28;
     float att = 1.0 / (1.0 + (dist * dist) / (r * r));
     float sep = abs(P.z - uLpos[i].z);
-    att *= 1.0 / (1.0 + sep * 1.4);
+    att *= 1.0 / (1.0 + sep * 1.35);
+    vec3 toLight = normalize(vec3(uLpos[i].xy - vUv, 0.55));
+    float cone = clamp(dot(toLight, L) * 0.35 + 0.65, 0.0, 1.0);
+    att *= cone;
 
-    // screen-space shadow: jittered march; big soft sources cast faint, soft shadows
+    // short jittered march toward the 3D key, with a soft penumbra
     float lit = 1.0;
     if (uShadow > 0.01) {
-      float j = hash(vUv * uRes) * 0.05;
+      float j = hash(vUv * uRes) * 0.035;
       float occ = 0.0;
-      for (int st = 1; st <= 8; st++) {
-        vec3 sp = P + L * (float(st) * 0.05 + j);
-        if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0 || sp.z > 0.9) break;
-        if (dlum(sp.xy) * 0.55 > sp.z + 0.035) occ += 1.0;
+      float soft = 0.0;
+      for (int st = 1; st <= 10; st++) {
+        float t = float(st) * 0.048 + j;
+        vec3 sp = P + L * t;
+        if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0) break;
+        float sd = jointDepth(sp.xy);
+        float jump = sd - d;
+        // a nearer occluder casts; a silhouette jump is ignored so walls do not ring
+        if (jump > 0.035 && jump < 0.22 && sd * 0.55 > sp.z + 0.02) {
+          occ += 1.0;
+          soft += 1.0 - float(st) / 10.0;
+        }
       }
-      float sh = smoothstep(0.0, 1.0, 1.0 - occ / 8.0);
-      float strength = uShadow * (1.0 - srcSize * 0.65) * (1.0 - softG * 0.5);
-      lit = mix(1.0, max(sh, 0.15), strength);
+      float sh = 1.0 - smoothstep(0.0, 4.5, occ) * (0.55 + 0.45 * soft / 10.0);
+      float strength = uShadow * (1.0 - srcSize * 0.55) * (1.0 - softG * 0.45);
+      lit = mix(1.0, max(sh, 0.22), strength);
     }
 
     vec3 H = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), mix(56.0, 8.0, w)) * (1.0 - srcSize) * 0.12 * (1.0 - softG);
+    float ndoth = max(dot(N, H), 0.0);
+    // broad sheen, stronger on brighter surfaces (skin, wood, glass) and never plastic
+    float spec = pow(ndoth, mix(28.0, 7.0, srcSize)) * (0.045 + 0.11 * luma) * (0.55 + 0.45 * diff) * (1.0 - softG * 0.6);
     float m = texture2D(uMask, vUv).r;
     float aim = uAim[i] < 0.5 ? 1.0 : (uAim[i] < 1.5 ? smoothstep(0.3, 0.7, m) : 1.0 - smoothstep(0.3, 0.7, m));
-    float cut = 1.0 - silkG * 0.22 - musG * 0.38;                        // fabric eats output
-    vec3 tint = mix(vec3(1.0), vec3(1.06, 0.98, 0.90), musG);            // muslin warms what passes
-    acc += (albedo * diff + vec3(spec)) * toLin(uLcol[i]) * tint * (uLint[i] * att * 2.4 * lit * aim * cut);
+    float cut = 1.0 - silkG * 0.22 - musG * 0.38;
+    vec3 tint = mix(vec3(1.0), vec3(1.06, 0.98, 0.90), musG);
+    vec3 keyCol = toLin(uLcol[i]) * tint;
+    acc += (albedo * diff + vec3(spec) * mix(vec3(1.0), keyCol, 0.35)) * keyCol * (uLint[i] * att * 2.65 * lit * aim * cut);
   }
-  acc *= (1.0 - negG * 0.5); // negative fill: the black floppy eats bounce
+  // bounce: nearby surfaces return a little fill; negative fill absorbs it
+  float bounce = 0.0;
+  bounce += dot(texture2D(uPhoto, clamp(vUv + vec2( px.x,  0.0) * 8.0, 0.0, 1.0)).rgb, vec3(0.333));
+  bounce += dot(texture2D(uPhoto, clamp(vUv + vec2(-px.x,  0.0) * 8.0, 0.0, 1.0)).rgb, vec3(0.333));
+  bounce += dot(texture2D(uPhoto, clamp(vUv + vec2( 0.0,  px.y) * 8.0, 0.0, 1.0)).rgb, vec3(0.333));
+  bounce += dot(texture2D(uPhoto, clamp(vUv + vec2( 0.0, -px.y) * 8.0, 0.0, 1.0)).rgb, vec3(0.333));
+  bounce *= 0.25;
+  acc += albedo * bounce * 0.08 * (1.0 - negG) * (0.25 + uAmbient);
 
-  vec3 color = toSRGB(aces(acc));
+  acc *= (1.0 - negG * 0.5); // negative fill: deeper shadows, less returned light
+
+  // filmic shoulder: highlights roll off, shadows stay the photograph's own colour
+  vec3 mapped = acc / (acc + vec3(0.85));
+  mapped = mix(mapped, aces(acc), 0.35);
+  vec3 color = toSRGB(mapped);
   color += (hash(vUv * uRes + 0.5) - 0.5) / 255.0; // dither: no banding in dark falloff
 
   if (uFC > 0.5 && uClay < 0.5) {
@@ -2977,7 +3161,7 @@ void main() {
   gl_FragColor = vec4(color, 1.0);
 }`;
 
-function glInit(photoImg, depthImg, maskImg) {
+function glInit(photoImg, depthImg, maskImg, normalImg) {
   const c = $("glc");
   const rscale = Math.min(1, 960 / photoImg.naturalWidth);
   c.width = Math.round(photoImg.naturalWidth * rscale);
@@ -3002,7 +3186,7 @@ function glInit(photoImg, depthImg, maskImg) {
   const aPos = gl.getAttribLocation(prog, "aPos");
   gl.enableVertexAttribArray(aPos);
   gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-  const mkTex = (img, unit) => {
+  const mkTex = (img, unit, filter) => {
     const t = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, t);
@@ -3010,13 +3194,13 @@ function glInit(photoImg, depthImg, maskImg) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     return t;
   };
-  // handles kept so Live relight can stream new frames into the same textures
-  studio.tex = { photo: mkTex(photoImg, 0), depth: mkTex(depthImg, 1) };
-  if (maskImg) studio.tex.mask = mkTex(maskImg, 2);
+  // Depth uses NEAREST so 16-bit RG packing is not blended into garbage.
+  studio.tex = { photo: mkTex(photoImg, 0, gl.LINEAR), depth: mkTex(depthImg, 1, gl.NEAREST) };
+  if (maskImg) studio.tex.mask = mkTex(maskImg, 2, gl.LINEAR);
   else {
     // no mask: a single white texel means "aim" has no effect · identical to no segmentation
     const t = gl.createTexture();
@@ -3028,10 +3212,26 @@ function glInit(photoImg, depthImg, maskImg) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
+  studio.hasNormal = Boolean(normalImg);
+  if (normalImg) studio.tex.normal = mkTex(normalImg, 3, gl.LINEAR);
+  else {
+    const t = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 255, 255]));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
   gl.uniform1i(gl.getUniformLocation(prog, "uPhoto"), 0);
   gl.uniform1i(gl.getUniformLocation(prog, "uDepth"), 1);
   gl.uniform1i(gl.getUniformLocation(prog, "uMask"), 2);
+  gl.uniform1i(gl.getUniformLocation(prog, "uNormal"), 3);
+  gl.uniform1f(gl.getUniformLocation(prog, "uHasNormal"), studio.hasNormal ? 1 : 0);
   gl.uniform2f(gl.getUniformLocation(prog, "uRes"), c.width, c.height);
+  gl.uniform2f(gl.getUniformLocation(prog, "uDepthRes"), depthImg.naturalWidth || depthImg.width, depthImg.naturalHeight || depthImg.height);
+  studio.depthRes = [depthImg.naturalWidth || depthImg.width, depthImg.naturalHeight || depthImg.height];
   gl.viewport(0, 0, c.width, c.height);
   studio.gl = gl;
   studio.prog = prog;
@@ -3051,10 +3251,12 @@ function glDraw() {
     intn.push(l.intensity * fixOf(l).punch);
     wrap.push(0.1 + l.size * 1.3);
   }
+  if (studio.depthRes) gl.uniform2f(u("uDepthRes"), studio.depthRes[0], studio.depthRes[1]);
+  gl.uniform1f(u("uHasNormal"), studio.hasNormal && !studio.holding ? 1.0 : 0.0);
   gl.uniform1f(u("uAmbient"), studio.holding ? 1.0 : studio.ambient);
   gl.uniform1f(u("uShadow"), studio.holding ? 0.0 : studio.shadow);
   gl.uniform1f(u("uFC"), studio.fc && !studio.holding ? 1.0 : 0.0);
-  gl.uniform1f(u("uClay"), (studio.clayPin || studio.clayAuto) && !studio.holding ? 1.0 : 0.0);
+  gl.uniform1f(u("uClay"), studio.clayPin && !studio.holding ? 1.0 : 0.0);
   const se = studio.sunEl;
   gl.uniform1f(u("uSunOn"), se && !studio.holding ? 1.0 : 0.0);
   if (se) {
@@ -3259,13 +3461,11 @@ function studioRenderHandles() {
         obj.y = Math.min(0.98, Math.max(0.02, (ev.clientY - r.top) / r.height));
         h.style.left = obj.x * 100 + "%";
         h.style.top = obj.y * 100 + "%";
-        studio.clayAuto = true; // clay view while moving: falloff and shadows read pure
         updateSunFeed();
         requestDraw();
       };
       const up = () => {
         h.classList.remove("drag");
-        studio.clayAuto = false;
         requestDraw();
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
@@ -3487,33 +3687,51 @@ async function studioLoad(frame) {
   $("studioBootStatus").textContent = "Building the set…";
   try {
     const setStatus = (t) => { $("studioBootStatus").textContent = t; };
-    const depthPromise = (async () => {
-      let depthUrl = DEPTH_CACHE.get(frame.dataUrl);
-      if (depthUrl) return depthUrl;
-      try {
-        // on-device: fast, free, sharper geometry · but never let a stalled
-        // model download strand the user; 90 s covers a first download on 4G
-        depthUrl = await Promise.race([
-          localDepth(frame, setStatus),
-          new Promise((_, rej) => setTimeout(() => rej(new Error("on-device depth timed out")), 45000)),
-        ]);
-      } catch (e) {
-        console.warn("on-device depth unavailable, using a neutral set:", e?.message || e);
-        sessionStorage.setItem("scrim-local-depth-broken", "1");
-        depthUrl = placeholderDepth();
+    const geoPromise = (async () => {
+      if (frame.normalUrl && frame.depthUrl) {
+        return { depthUrl: frame.depthUrl, normalUrl: frame.normalUrl, source: frame.geoSource || "moge2" };
       }
-      DEPTH_CACHE.set(frame.dataUrl, depthUrl);
-      return depthUrl;
+      if (window.__SCRIM_NATIVE__?.moge && window.ReactNativeWebView) {
+        try {
+          setStatus("Reading HD normals…");
+          const maps = await nativeCall("estimateMoge", 10 * 60 * 1000, { photo: frame.dataUrl });
+          if (maps.normalDataUrl && maps.depthDataUrl) {
+            return { depthUrl: maps.depthDataUrl, normalUrl: maps.normalDataUrl, source: "moge2" };
+          }
+        } catch (e) {
+          console.warn("MoGe-2 unavailable, falling back:", e?.message || e);
+        }
+      }
+      let depthUrl = DEPTH_CACHE.get(frame.dataUrl);
+      if (!depthUrl) {
+        try {
+          depthUrl = await Promise.race([
+            localDepth(frame, setStatus),
+            new Promise((_, rej) => setTimeout(() => rej(new Error("on-device depth timed out")), 45000)),
+          ]);
+        } catch (e) {
+          console.warn("on-device depth unavailable, using a neutral set:", e?.message || e);
+          sessionStorage.setItem("scrim-local-depth-broken", "1");
+          depthUrl = placeholderDepth();
+        }
+        DEPTH_CACHE.set(frame.dataUrl, depthUrl);
+      }
+      return { depthUrl, normalUrl: null, source: window.__SCRIM_NATIVE__?.depth ? "lidar" : "estimated" };
     })();
     const maskPromise = subjectMask(frame).catch((e) => { console.warn("segmentation unavailable:", e?.message || e); return null; });
-    const [depthUrl, maskUrl] = await Promise.all([depthPromise, maskPromise]);
-    const [photoImg, depthImg, maskImg] = await Promise.all([loadImg(frame.dataUrl), loadImg(depthUrl), maskUrl ? loadImg(maskUrl) : null]);
+    const [geo, maskUrl] = await Promise.all([geoPromise, maskPromise]);
+    const [photoImg, depthImg, maskImg, normalImg] = await Promise.all([
+      loadImg(frame.dataUrl), loadImg(geo.depthUrl), maskUrl ? loadImg(maskUrl) : null, geo.normalUrl ? loadImg(geo.normalUrl) : null,
+    ]);
     studio.hasMask = Boolean(maskImg);
-    glInit(photoImg, depthImg, maskImg);
+    studio.geoSource = geo.source;
+    const badge = $("studioGeoBadge");
+    if (badge) badge.textContent = geo.source === "moge2" ? "MoGe-2 HD Normals" : "LiDAR Depth";
+    glInit(photoImg, depthImg, maskImg, normalImg);
     studio.lights = [defaultLight(0)];
     studio.panels = [];
     studio.sel = 0; studio.gsel = 0; studio.selType = "light";
-    studio.ambient = 0.55;
+    studio.ambient = 0.42;
     $("studioBootStatus").textContent = "";
     $("studio").style.display = "block";
     $("realOut").innerHTML = "";
@@ -3543,6 +3761,25 @@ async function studioLoad(frame) {
   });
 });
 $("sAmb").addEventListener("input", () => { studio.ambient = Number($("sAmb").value); requestDraw(); });
+$("studioHdNormals")?.addEventListener("click", async () => {
+  const btn = $("studioHdNormals");
+  btn.disabled = true;
+  $("studioBootStatus").textContent = "Download HD Normals (184 MB)";
+  try {
+    await nativeCall("prepareMoge", 10 * 60 * 1000);
+    $("studioGeoBadge").textContent = "MoGe-2 HD Normals";
+    $("studioBootStatus").textContent = "MoGe-2 HD Normals are ready. Open a frame to relight with them.";
+    if (studio.frame) await studioLoad(studio.frame);
+  } catch (e) {
+    $("studioBootStatus").innerHTML = `<span class="err">${esc(e.message || e)}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+if (!window.__SCRIM_NATIVE__?.moge) {
+  const row = $("studioHdRow");
+  if (row) row.style.display = "none";
+}
 $("sShad").addEventListener("input", () => { studio.shadow = Number($("sShad").value); requestDraw(); });
 $("gSize").addEventListener("input", () => { const p = studio.panels[studio.gsel]; if (p) { p.radius = Number($("gSize").value); requestDraw(); } });
 $("gStr").addEventListener("input", () => { const p = studio.panels[studio.gsel]; if (p) { p.str = Number($("gStr").value); requestDraw(); } });
@@ -3732,7 +3969,7 @@ function rigToBrief() {
       : "about as bright as the key";
     const bgStops = 2 * Math.log2((p.dist + BG_BEHIND_M) / p.dist);
     const aim = l.aim === 1 ? " Flagged so it lands on the subject only." : l.aim === 2 ? " Flagged so it lands on the background only." : "";
-    return `- ${role}: ${p.fx.name} with ${p.mod.name}, ${kelvinOf(l)}K. Placed ${describeDirection(p.az, p.el)}, about ${fmtLen(p.dist)} from the subject. It is ${describeSoftness(p.ang, p.srcM, Math.abs(p.az) >= 110)}. Level: ${level}. Inverse square: a wall ${fmtLen(BG_BEHIND_M)} behind the subject receives about ${bgStops.toFixed(1)} stops less from this light.${aim}`;
+    return `- ${role}: ${kelvinOf(l)}K. Placed ${describeDirection(p.az, p.el)}, about ${fmtLen(p.dist)} from the subject. It is ${describeSoftness(p.ang, p.srcM, Math.abs(p.az) >= 110)}. Level: ${level}. Inverse square: a wall ${fmtLen(BG_BEHIND_M)} behind the subject receives about ${bgStops.toFixed(1)} stops less from this light.${aim}`;
   });
   const amb = studio.ambient;
   const ambLine = amb >= 0.95
@@ -3741,17 +3978,15 @@ function rigToBrief() {
     : `Existing light: bring the scene's current light down about ${Math.log2(1 / amb).toFixed(1)} stops, so the added lights dominate.`;
   const gripLines = studio.panels.map((p) => {
     const where = `the frame-${posWord(p.x, "left", "right")} side`;
-    if (p.type === "silk") return `a 4x4 china silk between the lights and ${where}: enlarges the apparent source there to about 1.2 m, softening shadow edges, at a cost of about half a stop`;
-    if (p.type === "muslin") return `a 4x4 muslin between the lights and ${where}: very soft, slightly warm, about one stop of loss`;
+    if (p.type === "silk") return `diffusion on ${where}: enlarges the apparent source there to about 1.2 m, softening shadow edges, at a cost of about half a stop`;
+    if (p.type === "muslin") return `heavy diffusion on ${where}: very soft, slightly warm wrap, about one stop of loss`;
     return `negative fill on ${where}: absorbs bounce so the shadows there sit about one stop deeper`;
   });
-  const gear = [...new Set(studio.lights.map((l) => `${fixOf(l).name} + ${modOf(l).name}`).concat(studio.panels.map((p) => GRIP_TYPES[p.type].name)))].join("; ");
   return [
-    "Lighting setup in physical terms (camera about 2.5 m from the subject):",
+    "Lighting setup in physical terms (camera about 2.5 m from the subject). Describe only the light: direction, elevation, softness, Kelvin, ratios, shadow quality, bounce and negative fill. No equipment appears in the photograph.",
     ...lines,
     ambLine,
-    gripLines.length ? `Grip: ${gripLines.join("; ")}.` : "",
-    `Gear, all OFF-CAMERA and never visible in the picture: ${gear}.`,
+    gripLines.length ? `Modifiers of the light itself: ${gripLines.join("; ")}.` : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -3806,8 +4041,8 @@ function renderTakes() {
 
 // the preview, exactly as the user sees it, minus the analysis overlays
 function previewGuide() {
-  const keep = { fc: studio.fc, clayPin: studio.clayPin, clayAuto: studio.clayAuto, holding: studio.holding };
-  Object.assign(studio, { fc: false, clayPin: false, clayAuto: false, holding: false });
+  const keep = { fc: studio.fc, clayPin: studio.clayPin, holding: studio.holding };
+  Object.assign(studio, { fc: false, clayPin: false, holding: false });
   glDraw();
   const url = $("glc").toDataURL("image/jpeg", 0.82);
   Object.assign(studio, keep);
@@ -3831,7 +4066,7 @@ $("makeReal").addEventListener("click", async () => {
       diagnosis: state?.frame === frame ? state?.diagnosis || null : null,
     });
     const j = await res.json();
-    if (!res.ok || j.error) throw new Error(j.error || `render failed (${res.status})`);
+    if (!res.ok || j.error || !j.render) throw new Error(j.error || j.detail || `The render did not come back (${res.status}). Try Make it real again.`);
     if (studio.frame !== frame) return; // a new frame took over mid-render
     takes.push({ n: takes.length + 1, src: j.render, label: rigLabel(), warning: j.warning || null });
     track("take", j.retried ? "retried" : "clean");
@@ -4367,6 +4602,7 @@ const HELP_STEPS = {
     cmp: [
       "On the Light tab, tap the dial and tap <b>Allow</b> when asked.",
       "If the needle drifts, wave the phone in a figure 8 to calibrate.",
+      "If motion was denied: <b>Settings</b> → <b>Apps</b> → <b>Scrim</b>, allow Motion &amp; Orientation if that switch is there, then reopen Scrim and tap the dial.",
     ],
     cam: [
       "<b>Settings</b> → <b>Apps</b> → <b>Scrim</b> → turn on <b>Camera</b>.",
@@ -4538,49 +4774,184 @@ renderShots();
   const card = document.getElementById("liveLightCard");
   if (!card) return;
   const native = window.__SCRIM_NATIVE__ || {};
-  if (!native.depth) return;
-  card.style.display = "";
+  if (native.depth || native.moge) card.style.display = "";
+  if (!native.moge) {
+    const dl = document.getElementById("downloadHdNormals");
+    if (dl) dl.style.display = "none";
+  }
 
   let running = false;
+  let locked = false;
   let timer = null;
+  let busy = false;
   const status = document.getElementById("liveStatus");
   const studioBox = document.getElementById("liveStudio");
   const canvas = document.getElementById("liveCanvas");
   const intSlider = document.getElementById("liveInt");
+  const softSlider = document.getElementById("liveSoft");
+  const kelvinSlider = document.getElementById("liveKelvin");
+  const kelvinLabel = document.getElementById("liveKelvinLabel");
+  const badge = document.getElementById("liveGeoBadge");
   let holding = false;
+  const live = { gl: null, prog: null, photo: null, depth: null, mask: null, normal: null, x: 0.18, y: 0.28, photoUrl: null, depthUrl: null, normalUrl: null, source: "lidar" };
+
+  window.__scrimMogeProgress = (ev) => {
+    if (ev?.message) setStatus(ev.message);
+  };
+
+  function setBadge(source) {
+    live.source = source || "lidar";
+    const text = live.source === "moge2" ? "MoGe-2 HD Normals" : "LiDAR Depth";
+    if (badge) badge.textContent = text;
+    const studioBadge = document.getElementById("studioGeoBadge");
+    if (studioBadge) studioBadge.textContent = text;
+  }
 
   function setStatus(t) { if (status) status.textContent = t || ""; }
 
-  function callNative(type) {
-    return new Promise((resolve) => {
-      const id = "live-" + Date.now() + "-" + Math.random().toString(36).slice(2);
-      const prev = window.__scrimNativeResolve;
-      window.__scrimNativeResolve = function(reply) {
-        if (reply && reply.id === id) {
-          window.__scrimNativeResolve = prev;
-          resolve(reply);
-        } else if (prev) {
-          prev(reply);
-        }
-      };
-      if (window.ReactNativeWebView) {
-        window.ReactNativeWebView.postMessage(JSON.stringify({ type, id }));
-      } else {
-        resolve({ ok: false, error: "Not in native shell" });
-      }
-      setTimeout(() => resolve({ ok: false, error: "timeout" }), 8000);
+  function loadImg(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("frame failed to decode"));
+      img.src = src;
     });
   }
+
+  function compile(gl, type, src) {
+    const h = gl.createShader(type);
+    gl.shaderSource(h, src); gl.compileShader(h);
+    if (!gl.getShaderParameter(h, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(h));
+    return h;
+  }
+
+  function ensureLiveGL(photoImg) {
+    if (!canvas) throw new Error("Live Light canvas missing");
+    const rscale = Math.min(1, 720 / photoImg.naturalWidth);
+    const w = Math.round(photoImg.naturalWidth * rscale);
+    const h = Math.round(photoImg.naturalHeight * rscale);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      live.gl = null;
+    }
+    if (live.gl) {
+      live.gl.viewport(0, 0, canvas.width, canvas.height);
+      live.gl.uniform2f(live.gl.getUniformLocation(live.prog, "uRes"), canvas.width, canvas.height);
+      return live.gl;
+    }
+    const gl = canvas.getContext("webgl", { preserveDrawingBuffer: true });
+    if (!gl) throw new Error("WebGL is unavailable on this device.");
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(prog, "aPos");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    const mkTex = (unit, filter) => {
+      const t = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      return t;
+    };
+    live.photo = mkTex(0, gl.LINEAR);
+    live.depth = mkTex(1, gl.NEAREST);
+    live.mask = mkTex(2, gl.LINEAR);
+    live.normal = mkTex(3, gl.LINEAR);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, live.mask);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, live.normal);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 255, 255]));
+    gl.uniform1i(gl.getUniformLocation(prog, "uPhoto"), 0);
+    gl.uniform1i(gl.getUniformLocation(prog, "uDepth"), 1);
+    gl.uniform1i(gl.getUniformLocation(prog, "uMask"), 2);
+    gl.uniform1i(gl.getUniformLocation(prog, "uNormal"), 3);
+    gl.uniform2f(gl.getUniformLocation(prog, "uRes"), canvas.width, canvas.height);
+    gl.uniform2f(gl.getUniformLocation(prog, "uDepthRes"), 192.0, 256.0);
+    gl.uniform2f(gl.getUniformLocation(prog, "uRes"), canvas.width, canvas.height);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    live.gl = gl;
+    live.prog = prog;
+    return gl;
+  }
+
+  function upload(gl, tex, unit, img) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  }
+
+  function drawLive(photoImg, depthImg, intensity, compare, normalImg) {
+    const gl = ensureLiveGL(photoImg);
+    gl.useProgram(live.prog);
+    upload(gl, live.photo, 0, photoImg);
+    upload(gl, live.depth, 1, depthImg);
+    if (normalImg) upload(gl, live.normal, 3, normalImg);
+    const u = (n) => gl.getUniformLocation(live.prog, n);
+    const keyInt = compare ? 0 : intensity;
+    const kelvin = Number(kelvinSlider?.value || 4200);
+    const soft = Number(softSlider?.value || 0.28);
+    gl.uniform2f(u("uDepthRes"), depthImg.naturalWidth || depthImg.width, depthImg.naturalHeight || depthImg.height);
+    gl.uniform1f(u("uHasNormal"), normalImg && !compare ? 1.0 : 0.0);
+    gl.uniform1f(u("uAmbient"), compare ? 1.0 : 0.30);
+    gl.uniform1f(u("uShadow"), compare ? 0.0 : 0.88);
+    gl.uniform1f(u("uFC"), 0.0);
+    gl.uniform1f(u("uClay"), 0.0);
+    gl.uniform1f(u("uSunOn"), 0.0);
+    gl.uniform1i(u("uCount"), compare ? 0 : 1);
+    gl.uniform3fv(u("uLpos"), [live.x, 1 - live.y, 0.72, 0, 0, 0, 0, 0, 0]);
+    gl.uniform3fv(u("uLcol"), [...kelvinRGB(kelvin), 1, 1, 1, 1, 1, 1]);
+    gl.uniform1fv(u("uLint"), [keyInt * 1.95, 0, 0]);
+    gl.uniform1fv(u("uLwrap"), [0.12 + soft * 0.7, 0.1, 0.1]);
+    gl.uniform1fv(u("uAim"), [0, 0, 0]);
+    gl.uniform3fv(u("uGrip"), [0, 0, 0, 0, 0, 0]);
+    gl.uniform1fv(u("uGripType"), [0, 0]);
+    gl.uniform1fv(u("uGripStr"), [0, 0]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  async function renderFrames(photoUrl, depthUrl, intensity, compare, normalUrl) {
+    const photoImg = await loadImg(photoUrl);
+    const depthImg = await loadImg(depthUrl || photoUrl);
+    const normalImg = normalUrl ? await loadImg(normalUrl) : null;
+    live.photoUrl = photoUrl;
+    live.depthUrl = depthUrl;
+    live.normalUrl = normalUrl || null;
+    if (studioBox) studioBox.style.display = "";
+    drawLive(photoImg, depthImg, intensity, compare, normalImg);
+  }
+
+  window.__scrimLiveRelight = renderFrames;
+  window.__scrimShowLiveCard = () => { card.style.display = ""; };
 
   const startBtn = document.getElementById("startLiveLight");
   if (startBtn) {
     startBtn.addEventListener("click", async () => {
       setStatus("Starting LiDAR…");
-      const r = await callNative("startLiveDepth");
-      if (!r.ok) { setStatus(r.error || "Could not start"); return; }
+      try {
+        await nativeCall("startLiveDepth", 8000);
+      } catch (e) {
+        setStatus(String(e.message || e));
+        return;
+      }
       running = true;
       if (studioBox) studioBox.style.display = "";
-      setStatus("Live. Move the phone. Virtual key light is on.");
+      const startRow = document.getElementById("liveStartRow");
+      if (startRow) startRow.style.display = "none";
+      setStatus("Live. Move the phone. The key light is shaping the real scene.");
       poll();
     });
   }
@@ -4589,40 +4960,136 @@ renderShots();
   if (stopBtn) {
     stopBtn.addEventListener("click", async () => {
       running = false;
+      locked = false;
       if (timer) clearTimeout(timer);
-      await callNative("stopLiveDepth");
+      try { await nativeCall("stopLiveDepth", 4000); } catch { /* already stopped */ }
       if (studioBox) studioBox.style.display = "none";
+      const startRow = document.getElementById("liveStartRow");
+      if (startRow) startRow.style.display = "";
       setStatus("");
     });
   }
 
   const holdBtn = document.getElementById("holdCompare");
   if (holdBtn) {
-    holdBtn.addEventListener("pointerdown", () => { holding = true; });
-    holdBtn.addEventListener("pointerup", () => { holding = false; });
-    holdBtn.addEventListener("pointerleave", () => { holding = false; });
+    holdBtn.addEventListener("pointerdown", () => { holding = true; redrawLocked(); });
+    holdBtn.addEventListener("pointerup", () => { holding = false; redrawLocked(); });
+    holdBtn.addEventListener("pointerleave", () => { holding = false; redrawLocked(); });
+  }
+  const redrawLocked = async () => {
+    if (!locked || !live.photoUrl) return;
+    const intensity = parseFloat(intSlider?.value || 1);
+    await renderFrames(live.photoUrl, live.depthUrl, intensity, holding, live.normalUrl);
+  };
+  if (intSlider) intSlider.addEventListener("input", () => { redrawLocked(); });
+  if (softSlider) softSlider.addEventListener("input", () => { redrawLocked(); });
+  if (kelvinSlider) kelvinSlider.addEventListener("input", () => {
+    if (kelvinLabel) kelvinLabel.textContent = `${kelvinSlider.value}K`;
+    redrawLocked();
+  });
+  if (canvas) {
+    const moveKey = (ev) => {
+      const r = canvas.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return;
+      live.x = Math.min(0.98, Math.max(0.02, (ev.clientX - r.left) / r.width));
+      live.y = Math.min(0.98, Math.max(0.02, (ev.clientY - r.top) / r.height));
+    };
+    canvas.addEventListener("pointerdown", (ev) => {
+      canvas.setPointerCapture(ev.pointerId);
+      moveKey(ev);
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      if (ev.buttons) {
+        moveKey(ev);
+        redrawLocked();
+      }
+    });
+  }
+
+  const downloadBtn = document.getElementById("downloadHdNormals");
+  if (downloadBtn) {
+    downloadBtn.addEventListener("click", async () => {
+      setStatus("Download HD Normals (184 MB)");
+      try {
+        await nativeCall("prepareMoge", 10 * 60 * 1000);
+        setBadge("moge2");
+        setStatus("MoGe-2 HD Normals are ready on this phone.");
+        downloadBtn.style.display = "none";
+      } catch (e) {
+        setStatus(String(e.message || e));
+      }
+    });
+  }
+
+  const lockBtn = document.getElementById("lockFrameRelight");
+  if (lockBtn) {
+    lockBtn.addEventListener("click", async () => {
+      setStatus("Locking the frame…");
+      try {
+        const maps = await nativeCall("lockFrameRelight", 10 * 60 * 1000);
+        locked = true;
+        running = false;
+        if (timer) clearTimeout(timer);
+        const source = maps.source === "moge2" && maps.normalDataUrl ? "moge2" : "lidar";
+        setBadge(source);
+        if (source !== "moge2") setStatus(maps.error ? `LiDAR Depth · ${maps.error}` : "LiDAR Depth");
+        else setStatus(`MoGe-2 HD Normals · ${maps.inferenceMs || 0} ms`);
+        await renderFrames(maps.photoDataUrl, maps.depthDataUrl || maps.photoDataUrl, parseFloat(intSlider?.value || 1), false, maps.normalDataUrl || null);
+      } catch (e) {
+        setStatus(String(e.message || e));
+      }
+    });
+  }
+
+  const renderBtn = document.getElementById("liveRender");
+  if (renderBtn) {
+    renderBtn.addEventListener("click", async () => {
+      if (!live.photoUrl) {
+        setStatus("Lock a frame before rendering.");
+        return;
+      }
+      setStatus("Opening the locked frame in Relight Studio…");
+      const frame = {
+        dataUrl: live.photoUrl,
+        depthUrl: live.depthUrl,
+        normalUrl: live.normalUrl,
+        geoSource: live.source,
+      };
+      $("studioBlock").hidden = false;
+      await studioLoad(frame);
+      if (studio.lights[0]) {
+        studio.lights[0].x = live.x;
+        studio.lights[0].y = live.y;
+        studio.lights[0].intensity = parseFloat(intSlider?.value || 1);
+        studio.lights[0].size = parseFloat(softSlider?.value || 0.28);
+        const k = Number(kelvinSlider?.value || 4200);
+        const [lo, hi] = fixOf(studio.lights[0]).cct;
+        studio.lights[0].warmth = Math.min(1, Math.max(0, (hi - k) / Math.max(hi - lo, 1)));
+        studioSyncSliders();
+        studioRenderHandles();
+        requestDraw();
+      }
+      $("makeReal")?.click();
+    });
   }
 
   async function poll() {
     if (!running) return;
-    const r = await callNative("latestLiveFrame");
-    if (r.ok && r.frame && r.frame.ok && r.frame.photo) {
-      const img = new Image();
-      img.onload = function() {
-        if (!canvas) return;
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0);
-        if (!holding && intSlider) {
-          const intensity = parseFloat(intSlider.value || 1);
-          ctx.fillStyle = "rgba(232,163,61," + Math.max(0, (intensity - 1) * 0.18) + ")";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-      };
-      img.src = r.frame.photo;
+    if (busy) { timer = setTimeout(poll, 80); return; }
+    busy = true;
+    try {
+      const reply = await nativeCall("latestLiveFrame", 4000);
+      const frame = reply.frame;
+      if (frame && frame.ok && frame.photo && frame.depth) {
+        const intensity = parseFloat(intSlider?.value || 1);
+        await renderFrames(frame.photo, frame.depth, intensity, holding);
+      }
+    } catch (e) {
+      setStatus(String(e.message || e));
+    } finally {
+      busy = false;
+      if (running) timer = setTimeout(poll, 80);
     }
-    timer = setTimeout(poll, 340);
   }
 })();
 
