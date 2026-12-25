@@ -2896,6 +2896,7 @@ const FS = `precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uPhoto, uDepth, uMask;
 uniform vec2 uRes;
+uniform vec2 uDepthRes;
 uniform float uAmbient, uShadow, uFC, uClay, uSunOn, uSunWrap;
 uniform vec3 uSunDir, uSunCol;
 uniform int uCount;
@@ -2914,7 +2915,29 @@ float decodeDepth(vec4 t) {
   if (t.b < 0.002 && (t.r > 0.002 || t.g > 0.002)) return (t.r * 65280.0 + t.g * 255.0) / 65535.0;
   return t.r;
 }
-float dlum(vec2 uv) { return decodeDepth(texture2D(uDepth, uv)); }
+float rawDepthTexel(vec2 texel) {
+  vec2 uv = (clamp(texel, vec2(0.0), uDepthRes - 1.0) + 0.5) / uDepthRes;
+  return decodeDepth(texture2D(uDepth, uv));
+}
+// Software bilinear on unpacked 16-bit samples. Hardware LINEAR would blend
+// the high/low bytes and corrupt depth; NEAREST alone leaves blocky silhouettes.
+float dlum(vec2 uv) {
+  vec2 p = uv * uDepthRes - 0.5;
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  float d00 = rawDepthTexel(i);
+  float d10 = rawDepthTexel(i + vec2(1.0, 0.0));
+  float d01 = rawDepthTexel(i + vec2(0.0, 1.0));
+  float d11 = rawDepthTexel(i + vec2(1.0, 1.0));
+  float dmin = min(min(d00, d10), min(d01, d11));
+  float dmax = max(max(d00, d10), max(d01, d11));
+  if (dmax - dmin > 0.07) {
+    // Depth jump: stay on the nearest surface instead of blending a halo.
+    vec2 n = floor(uv * uDepthRes);
+    return rawDepthTexel(n);
+  }
+  return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+}
 vec3 toLin(vec3 c) { return pow(c, vec3(2.2)); }
 vec3 toSRGB(vec3 c) { return pow(max(c, 0.0), vec3(1.0 / 2.2)); }
 vec3 aces(vec3 x) { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
@@ -2936,7 +2959,8 @@ float jointDepth(vec2 uv) {
       float spat = exp(-dot(o, o) / 6.5);
       vec3 dc = c - guide;
       float range = exp(-dot(dc, dc) / 0.035);
-      float w = spat * range;
+      float jump = abs(d - dlum(uv)) > 0.07 ? 0.0 : 1.0;
+      float w = spat * range * jump;
       acc += d * w;
       wacc += w;
     }
@@ -2946,6 +2970,8 @@ float jointDepth(vec2 uv) {
 
 float guidedDepth(vec2 uv, float d0, vec3 guide) {
   float nd = dlum(uv);
+  // A foreground/background jump is not a surface slope.
+  if (abs(nd - d0) > 0.055) return d0;
   vec3 c = texture2D(uPhoto, uv).rgb;
   vec3 dc = c - guide;
   float w = exp(-dot(dc, dc) / 0.04);
@@ -2973,20 +2999,27 @@ void main() {
   float bl = guidedDepth(vUv + vec2(-npx.x, -npx.y), d, guide), bc = guidedDepth(vUv + vec2(0.0, -npx.y), d, guide), br = guidedDepth(vUv + vec2(npx.x, -npx.y), d, guide);
   float gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
   float gy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
-  vec3 N = normalize(vec3(-gx * 2.8, -gy * 2.8, 1.0));
+  vec3 N = normalize(vec3(-gx * 3.4, -gy * 3.4, 1.0));
   vec3 P = vec3(vUv, d * 0.55);
   vec3 V = vec3(0.0, 0.0, 1.0);
 
-  // depth AO: nearer neighbours occlude ambient, so crevices darken first
+  // depth AO on the same surface only. A nearer foreground neighbour is a
+  // silhouette, not a crevice, and must not draw a dark ring.
   float occN = 0.0;
   float aoR = 7.0;
-  if (guidedDepth(vUv + vec2( px.x,  0.0)  * aoR, d, guide) > d + 0.02) occN += 1.0;
-  if (guidedDepth(vUv + vec2(-px.x,  0.0)  * aoR, d, guide) > d + 0.02) occN += 1.0;
-  if (guidedDepth(vUv + vec2( 0.0,  px.y)  * aoR, d, guide) > d + 0.02) occN += 1.0;
-  if (guidedDepth(vUv + vec2( 0.0, -px.y)  * aoR, d, guide) > d + 0.02) occN += 1.0;
-  if (guidedDepth(vUv + vec2( px.x,  px.y) * aoR * 0.7, d, guide) > d + 0.02) occN += 1.0;
-  if (guidedDepth(vUv + vec2(-px.x, -px.y) * aoR * 0.7, d, guide) > d + 0.02) occN += 1.0;
-  float ao = 1.0 - (occN / 6.0) * 0.45;
+  float n0 = dlum(vUv + vec2( px.x,  0.0)  * aoR);
+  float n1 = dlum(vUv + vec2(-px.x,  0.0)  * aoR);
+  float n2 = dlum(vUv + vec2( 0.0,  px.y)  * aoR);
+  float n3 = dlum(vUv + vec2( 0.0, -px.y)  * aoR);
+  float n4 = dlum(vUv + vec2( px.x,  px.y) * aoR * 0.7);
+  float n5 = dlum(vUv + vec2(-px.x, -px.y) * aoR * 0.7);
+  if (n0 > d + 0.015 && n0 < d + 0.06) occN += 1.0;
+  if (n1 > d + 0.015 && n1 < d + 0.06) occN += 1.0;
+  if (n2 > d + 0.015 && n2 < d + 0.06) occN += 1.0;
+  if (n3 > d + 0.015 && n3 < d + 0.06) occN += 1.0;
+  if (n4 > d + 0.015 && n4 < d + 0.06) occN += 1.0;
+  if (n5 > d + 0.015 && n5 < d + 0.06) occN += 1.0;
+  float ao = 1.0 - (occN / 6.0) * 0.38;
 
   // grip influence at this pixel: silk/muslin soften, negative fill subtracts
   float silkG = 0.0, musG = 0.0, negG = 0.0;
@@ -3013,14 +3046,16 @@ void main() {
     vec3 Lv = uLpos[i] - P;
     float dist = length(Lv);
     vec3 L = normalize(Lv);
-    float w = uLwrap[i] + softG * 1.4;   // diffusion grows the apparent source
+    float w = min(uLwrap[i] + softG * 0.7, 0.55);   // keep wrap modest so the key stays directional
     float srcSize = clamp((w - 0.1) / 1.3, 0.0, 1.0);
-    float diff = clamp((dot(N, L) + w) / (1.0 + w), 0.0, 1.0);
-    // bigger apparent sources fall off more gently near the source
-    float r = 0.55 + srcSize * 0.45;
+    float ndotl = dot(N, L);
+    float diff = clamp((ndotl + w * 0.35) / (1.0 + w * 0.35), 0.0, 1.0);
+    diff = diff * diff * (0.35 + 0.65 * diff); // unlit side falls into shadow
+    // inverse-square falloff in frame space, tighter than a flat fill
+    float r = 0.28 + srcSize * 0.22;
     float att = 1.0 / (1.0 + (dist * dist) / (r * r));
     float sep = abs(P.z - uLpos[i].z);
-    att *= 1.0 / (1.0 + sep * 1.4);
+    att *= 1.0 / (1.0 + sep * 1.8);
 
     // screen-space shadow: jittered march; big soft sources cast faint, soft shadows
     float lit = 1.0;
@@ -3043,7 +3078,7 @@ void main() {
     float aim = uAim[i] < 0.5 ? 1.0 : (uAim[i] < 1.5 ? smoothstep(0.3, 0.7, m) : 1.0 - smoothstep(0.3, 0.7, m));
     float cut = 1.0 - silkG * 0.22 - musG * 0.38;                        // fabric eats output
     vec3 tint = mix(vec3(1.0), vec3(1.06, 0.98, 0.90), musG);            // muslin warms what passes
-    acc += (albedo * diff + vec3(spec)) * toLin(uLcol[i]) * tint * (uLint[i] * att * 2.4 * lit * aim * cut);
+    acc += (albedo * diff + vec3(spec)) * toLin(uLcol[i]) * tint * (uLint[i] * att * 3.1 * lit * aim * cut);
   }
   // bounce: nearby surfaces return a little fill; negative fill absorbs it
   float bounce = 0.0;
@@ -3052,7 +3087,7 @@ void main() {
   bounce += dot(texture2D(uPhoto, clamp(vUv + vec2( 0.0,  px.y) * 8.0, 0.0, 1.0)).rgb, vec3(0.333));
   bounce += dot(texture2D(uPhoto, clamp(vUv + vec2( 0.0, -px.y) * 8.0, 0.0, 1.0)).rgb, vec3(0.333));
   bounce *= 0.25;
-  acc += albedo * bounce * 0.16 * (1.0 - negG) * (0.35 + uAmbient);
+  acc += albedo * bounce * 0.08 * (1.0 - negG) * (0.25 + uAmbient);
 
   acc *= (1.0 - negG * 0.5); // negative fill: deeper shadows, less returned light
 
@@ -3129,6 +3164,8 @@ function glInit(photoImg, depthImg, maskImg) {
   gl.uniform1i(gl.getUniformLocation(prog, "uDepth"), 1);
   gl.uniform1i(gl.getUniformLocation(prog, "uMask"), 2);
   gl.uniform2f(gl.getUniformLocation(prog, "uRes"), c.width, c.height);
+  gl.uniform2f(gl.getUniformLocation(prog, "uDepthRes"), depthImg.naturalWidth || depthImg.width, depthImg.naturalHeight || depthImg.height);
+  studio.depthRes = [depthImg.naturalWidth || depthImg.width, depthImg.naturalHeight || depthImg.height];
   gl.viewport(0, 0, c.width, c.height);
   studio.gl = gl;
   studio.prog = prog;
@@ -3148,6 +3185,7 @@ function glDraw() {
     intn.push(l.intensity * fixOf(l).punch);
     wrap.push(0.1 + l.size * 1.3);
   }
+  if (studio.depthRes) gl.uniform2f(u("uDepthRes"), studio.depthRes[0], studio.depthRes[1]);
   gl.uniform1f(u("uAmbient"), studio.holding ? 1.0 : studio.ambient);
   gl.uniform1f(u("uShadow"), studio.holding ? 0.0 : studio.shadow);
   gl.uniform1f(u("uFC"), studio.fc && !studio.holding ? 1.0 : 0.0);
@@ -4711,6 +4749,8 @@ renderShots();
     gl.uniform1i(gl.getUniformLocation(prog, "uDepth"), 1);
     gl.uniform1i(gl.getUniformLocation(prog, "uMask"), 2);
     gl.uniform2f(gl.getUniformLocation(prog, "uRes"), canvas.width, canvas.height);
+    gl.uniform2f(gl.getUniformLocation(prog, "uDepthRes"), 192.0, 256.0);
+    gl.uniform2f(gl.getUniformLocation(prog, "uRes"), canvas.width, canvas.height);
     gl.viewport(0, 0, canvas.width, canvas.height);
     live.gl = gl;
     live.prog = prog;
@@ -4731,16 +4771,17 @@ renderShots();
     upload(gl, live.depth, 1, depthImg);
     const u = (n) => gl.getUniformLocation(live.prog, n);
     const keyInt = compare ? 0 : intensity;
-    gl.uniform1f(u("uAmbient"), compare ? 1.0 : 0.32);
-    gl.uniform1f(u("uShadow"), compare ? 0.0 : 0.62);
+    gl.uniform2f(u("uDepthRes"), depthImg.naturalWidth || depthImg.width, depthImg.naturalHeight || depthImg.height);
+    gl.uniform1f(u("uAmbient"), compare ? 1.0 : 0.12);
+    gl.uniform1f(u("uShadow"), compare ? 0.0 : 0.78);
     gl.uniform1f(u("uFC"), 0.0);
     gl.uniform1f(u("uClay"), 0.0);
     gl.uniform1f(u("uSunOn"), 0.0);
     gl.uniform1i(u("uCount"), compare ? 0 : 1);
     gl.uniform3fv(u("uLpos"), [live.x, 1 - live.y, 0.78, 0, 0, 0, 0, 0, 0]);
     gl.uniform3fv(u("uLcol"), [...kelvinRGB(4200), 1, 1, 1, 1, 1, 1]);
-    gl.uniform1fv(u("uLint"), [keyInt * 1.35, 0, 0]);
-    gl.uniform1fv(u("uLwrap"), [0.72, 0.1, 0.1]);
+    gl.uniform1fv(u("uLint"), [keyInt * 1.85, 0, 0]);
+    gl.uniform1fv(u("uLwrap"), [0.22, 0.1, 0.1]);
     gl.uniform1fv(u("uAim"), [0, 0, 0]);
     gl.uniform3fv(u("uGrip"), [0, 0, 0, 0, 0, 0]);
     gl.uniform1fv(u("uGripType"), [0, 0]);
@@ -4799,6 +4840,7 @@ renderShots();
   if (canvas) {
     const moveKey = (ev) => {
       const r = canvas.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return;
       live.x = Math.min(0.98, Math.max(0.02, (ev.clientX - r.left) / r.width));
       live.y = Math.min(0.98, Math.max(0.02, (ev.clientY - r.top) / r.height));
     };
