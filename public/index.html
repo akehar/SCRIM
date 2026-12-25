@@ -813,18 +813,18 @@
         <button class="cmode" role="tab" data-cmode="meter" aria-selected="false" type="button">Meter</button>
       </div>
       <p class="dialhint" id="dialHint">One shot: the read, a rig you can shape, a photo of every take</p>
-      <div class="card" id="liveLightCard" style="display:none">
+      <div class="card" id="liveLightCard" style="display:none;padding-bottom:78px">
         <h2 style="color:var(--ochre)">Live Light</h2>
         <p class="hint" style="margin:0 0 10px">LiDAR is available on this device. See a virtual key light fall on the real scene in front of you. Drag the phone, adjust intensity, hold to compare with the original.</p>
-        <div class="actions" style="grid-template-columns:1fr">
+        <div class="actions" id="liveStartRow" style="grid-template-columns:1fr">
           <button class="btn primary" id="startLiveLight" type="button">Start Live Light</button>
         </div>
         <p class="status" id="liveStatus"></p>
         <div id="liveStudio" style="display:none;margin-top:10px">
-          <canvas id="liveCanvas" style="width:100%;max-height:60vh;border-radius:12px;background:#111;display:block"></canvas>
-          <p class="hint" style="margin:8px 0 0">The real camera feed, relit from LiDAR depth. Drag intensity to shape the key.</p>
+          <canvas id="liveCanvas" style="width:100%;max-height:60vh;border-radius:12px;background:#111;display:block;touch-action:none"></canvas>
+          <p class="hint" id="liveCaption" style="margin:8px 72px 0 0">The real camera feed, relit from LiDAR depth. Drag on the picture to move the key, then set intensity.</p>
           <div class="actions" style="grid-template-columns:1fr 1fr;margin-top:8px">
-            <button class="btn" id="stopLiveLight" type="button">Stop</button>
+            <button class="btn" id="stopLiveLight" type="button">Stop Live Light</button>
             <button class="btn" id="holdCompare" type="button">Hold to compare</button>
           </div>
           <label style="display:block;margin-top:10px;font-size:12px;color:var(--muted)">Key intensity
@@ -2908,7 +2908,13 @@ uniform vec3 uGrip[2];      // x, y, radius (uv space)
 uniform float uGripType[2]; // 0 none, 1 china silk, 2 muslin, 3 negative fill
 uniform float uGripStr[2];
 
-float dlum(vec2 uv) { return dot(texture2D(uDepth, uv).rgb, vec3(0.299, 0.587, 0.114)); }
+float decodeDepth(vec4 t) {
+  // LiDAR maps arrive as 16-bit RG packed PNG with blue left at 0.
+  // Studio model depth is grayscale, so R≈G≈B.
+  if (t.b < 0.002 && (t.r > 0.002 || t.g > 0.002)) return (t.r * 65280.0 + t.g * 255.0) / 65535.0;
+  return t.r;
+}
+float dlum(vec2 uv) { return decodeDepth(texture2D(uDepth, uv)); }
 vec3 toLin(vec3 c) { return pow(c, vec3(2.2)); }
 vec3 toSRGB(vec3 c) { return pow(max(c, 0.0), vec3(1.0 / 2.2)); }
 vec3 aces(vec3 x) { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
@@ -2918,7 +2924,7 @@ float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.545
 // so faces, jawlines and furniture keep crisp normals instead of blobs.
 float jointDepth(vec2 uv) {
   vec3 guide = texture2D(uPhoto, uv).rgb;
-  vec2 step = 1.6 / uRes;
+  vec2 step = 2.4 / uRes;
   float acc = 0.0;
   float wacc = 0.0;
   for (int j = -2; j <= 2; j++) {
@@ -2961,13 +2967,13 @@ void main() {
   // Neighbour depth follows the photo: across a colour edge the sample stays
   // on this surface, so the normal snaps to jawlines and furniture instead of
   // smearing over the low-res LiDAR grid.
-  vec2 npx = px * 2.4; // wider step so 256x192 LiDAR still yields usable slopes
+  vec2 npx = px * 3.2; // wide derivative so 8-bit/LiDAR steps do not become zebra normals
   float tl = guidedDepth(vUv + vec2(-npx.x,  npx.y), d, guide), tc = guidedDepth(vUv + vec2(0.0,  npx.y), d, guide), tr = guidedDepth(vUv + vec2(npx.x,  npx.y), d, guide);
   float ml = guidedDepth(vUv + vec2(-npx.x,  0.0), d, guide),                                                      mr = guidedDepth(vUv + vec2(npx.x,  0.0), d, guide);
   float bl = guidedDepth(vUv + vec2(-npx.x, -npx.y), d, guide), bc = guidedDepth(vUv + vec2(0.0, -npx.y), d, guide), br = guidedDepth(vUv + vec2(npx.x, -npx.y), d, guide);
   float gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
   float gy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
-  vec3 N = normalize(vec3(-gx * 7.5, -gy * 7.5, 1.0));
+  vec3 N = normalize(vec3(-gx * 2.8, -gy * 2.8, 1.0));
   vec3 P = vec3(vUv, d * 0.55);
   vec3 V = vec3(0.0, 0.0, 1.0);
 
@@ -3024,7 +3030,7 @@ void main() {
       for (int st = 1; st <= 8; st++) {
         vec3 sp = P + L * (float(st) * 0.05 + j);
         if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0 || sp.z > 0.9) break;
-        if (dlum(sp.xy) * 0.55 > sp.z + 0.035) occ += 1.0;
+        if (jointDepth(sp.xy) * 0.55 > sp.z + 0.045) occ += 1.0;
       }
       float sh = smoothstep(0.0, 1.0, 1.0 - occ / 8.0);
       float strength = uShadow * (1.0 - srcSize * 0.65) * (1.0 - softG * 0.5);
@@ -3093,7 +3099,7 @@ function glInit(photoImg, depthImg, maskImg) {
   const aPos = gl.getAttribLocation(prog, "aPos");
   gl.enableVertexAttribArray(aPos);
   gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-  const mkTex = (img, unit) => {
+  const mkTex = (img, unit, filter) => {
     const t = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, t);
@@ -3101,13 +3107,13 @@ function glInit(photoImg, depthImg, maskImg) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     return t;
   };
-  // handles kept so Live relight can stream new frames into the same textures
-  studio.tex = { photo: mkTex(photoImg, 0), depth: mkTex(depthImg, 1) };
-  if (maskImg) studio.tex.mask = mkTex(maskImg, 2);
+  // Depth uses NEAREST so 16-bit RG packing is not blended into garbage.
+  studio.tex = { photo: mkTex(photoImg, 0, gl.LINEAR), depth: mkTex(depthImg, 1, gl.NEAREST) };
+  if (maskImg) studio.tex.mask = mkTex(maskImg, 2, gl.LINEAR);
   else {
     // no mask: a single white texel means "aim" has no effect · identical to no segmentation
     const t = gl.createTexture();
@@ -3918,7 +3924,7 @@ $("makeReal").addEventListener("click", async () => {
       diagnosis: state?.frame === frame ? state?.diagnosis || null : null,
     });
     const j = await res.json();
-    if (!res.ok || j.error) throw new Error(j.error || `render failed (${res.status})`);
+    if (!res.ok || j.error || !j.render) throw new Error(j.error || j.detail || `The render did not come back (${res.status}). Try Make it real again.`);
     if (studio.frame !== frame) return; // a new frame took over mid-render
     takes.push({ n: takes.length + 1, src: j.render, label: rigLabel(), warning: j.warning || null });
     track("take", j.retried ? "retried" : "clean");
@@ -4636,7 +4642,7 @@ renderShots();
   const canvas = document.getElementById("liveCanvas");
   const intSlider = document.getElementById("liveInt");
   let holding = false;
-  const live = { gl: null, prog: null, photo: null, depth: null, mask: null };
+  const live = { gl: null, prog: null, photo: null, depth: null, mask: null, x: 0.18, y: 0.28 };
 
   function setStatus(t) { if (status) status.textContent = t || ""; }
 
@@ -4685,19 +4691,19 @@ renderShots();
     const aPos = gl.getAttribLocation(prog, "aPos");
     gl.enableVertexAttribArray(aPos);
     gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-    const mkTex = (unit) => {
+    const mkTex = (unit, filter) => {
       const t = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
       return t;
     };
-    live.photo = mkTex(0);
-    live.depth = mkTex(1);
-    live.mask = mkTex(2);
+    live.photo = mkTex(0, gl.LINEAR);
+    live.depth = mkTex(1, gl.NEAREST);
+    live.mask = mkTex(2, gl.LINEAR);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, live.mask);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
@@ -4731,10 +4737,10 @@ renderShots();
     gl.uniform1f(u("uClay"), 0.0);
     gl.uniform1f(u("uSunOn"), 0.0);
     gl.uniform1i(u("uCount"), compare ? 0 : 1);
-    gl.uniform3fv(u("uLpos"), [0.16, 0.70, 0.78, 0, 0, 0, 0, 0, 0]);
+    gl.uniform3fv(u("uLpos"), [live.x, 1 - live.y, 0.78, 0, 0, 0, 0, 0, 0]);
     gl.uniform3fv(u("uLcol"), [...kelvinRGB(4200), 1, 1, 1, 1, 1, 1]);
-    gl.uniform1fv(u("uLint"), [keyInt * 1.45, 0, 0]);
-    gl.uniform1fv(u("uLwrap"), [0.55, 0.1, 0.1]);
+    gl.uniform1fv(u("uLint"), [keyInt * 1.35, 0, 0]);
+    gl.uniform1fv(u("uLwrap"), [0.72, 0.1, 0.1]);
     gl.uniform1fv(u("uAim"), [0, 0, 0]);
     gl.uniform3fv(u("uGrip"), [0, 0, 0, 0, 0, 0]);
     gl.uniform1fv(u("uGripType"), [0, 0]);
@@ -4763,6 +4769,8 @@ renderShots();
       }
       running = true;
       if (studioBox) studioBox.style.display = "";
+      const startRow = document.getElementById("liveStartRow");
+      if (startRow) startRow.style.display = "none";
       setStatus("Live. Move the phone. The key light is shaping the real scene.");
       poll();
     });
@@ -4775,6 +4783,8 @@ renderShots();
       if (timer) clearTimeout(timer);
       try { await nativeCall("stopLiveDepth", 4000); } catch { /* already stopped */ }
       if (studioBox) studioBox.style.display = "none";
+      const startRow = document.getElementById("liveStartRow");
+      if (startRow) startRow.style.display = "";
       setStatus("");
     });
   }
@@ -4786,6 +4796,20 @@ renderShots();
     holdBtn.addEventListener("pointerleave", () => { holding = false; });
   }
   if (intSlider) intSlider.addEventListener("input", () => { /* next frame draws the new intensity */ });
+  if (canvas) {
+    const moveKey = (ev) => {
+      const r = canvas.getBoundingClientRect();
+      live.x = Math.min(0.98, Math.max(0.02, (ev.clientX - r.left) / r.width));
+      live.y = Math.min(0.98, Math.max(0.02, (ev.clientY - r.top) / r.height));
+    };
+    canvas.addEventListener("pointerdown", (ev) => {
+      canvas.setPointerCapture(ev.pointerId);
+      moveKey(ev);
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      if (ev.buttons) moveKey(ev);
+    });
+  }
 
   async function poll() {
     if (!running) return;

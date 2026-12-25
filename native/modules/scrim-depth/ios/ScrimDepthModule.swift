@@ -140,12 +140,20 @@ private enum DepthHelpers {
     let lo = finite[Int(Float(finite.count - 1) * 0.02)]
     let hi = finite[Int(Float(finite.count - 1) * 0.98)]
     let span = max(hi - lo, 1e-6)
-    var gray = [UInt8](repeating: 0, count: w * h)
+    // 16-bit depth packed into RG. 8-bit grayscale turned a sloped wall into
+    // discrete contours, and the relight shader lit those steps as zebra stripes.
+    var rgba = [UInt8](repeating: 0, count: w * h * 4)
     for i in 0..<(w * h) {
-      gray[i] = UInt8(max(0, min(255, (disp[i] - lo) / span * 255)))
+      let n = UInt16(max(0, min(65535, Int(((disp[i] - lo) / span) * 65535.0))))
+      rgba[i * 4] = UInt8(n >> 8)
+      rgba[i * 4 + 1] = UInt8(n & 255)
+      rgba[i * 4 + 2] = 0
+      rgba[i * 4 + 3] = 255
     }
-    guard let gs = CGColorSpace(name: CGColorSpace.linearGray),
-          let ctx = gray.withUnsafeMutableBytes({ CGContext(data: $0.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: gs, bitmapInfo: CGImageAlphaInfo.none.rawValue) }),
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = rgba.withUnsafeMutableBytes({
+            CGContext(data: $0.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+          }),
           let cg = ctx.makeImage()
     else { throw NSError(domain: "Scrim", code: 5) }
     let rot = CIImage(cgImage: cg).oriented(.right)

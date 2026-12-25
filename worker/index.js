@@ -286,6 +286,7 @@ async function verifyRender(env, beforeData, beforeMime, afterData, afterMime) {
 Check only for these defects in IMAGE 2:
 - addedGear: any lighting equipment, light stand, softbox, panel, umbrella, lantern, reflector, frame, silk, flag or fabric that is not in IMAGE 1, OR an existing lamp or fixture that changed shape, size or position.
 - changedObjects: any person, face, pose, prop or background object that appeared, disappeared, moved or changed shape.
+A change in brightness, colour, contrast, shadows, or facial shading is intended and is NOT changedObjects.
 Reply with strict JSON only: {"addedGear": true|false, "changedObjects": true|false, "what": "a few words naming the defect, or empty"}`;
   const j = await gemini(env, env.VISION_MODEL || "gemini-3.5-flash", {
     contents: [{
@@ -305,28 +306,30 @@ Reply with strict JSON only: {"addedGear": true|false, "changedObjects": true|fa
 // changed scene. Returns the best render plus what happened.
 async function renderChecked(env, data, mime, brief, diagnosis, gear, kit, guide) {
   let out = await renderLook(env, data, mime, brief, diagnosis, gear, kit, guide, "");
-  if (!out) return { render: null };
-  const flagged = (v) => v && (v.addedGear === true || v.changedObjects === true);
+  if (!out) return { render: null, error: "The image model returned no picture. Try Make it real again." };
+  const truthy = (v) => v === true || v === "true" || v === 1;
+  const gearFlag = (v) => Boolean(v && truthy(v.addedGear));
+  const sceneFlag = (v) => Boolean(v && truthy(v.changedObjects));
   const v1 = await verifyRender(env, data, mime, out.data, out.mimeType).catch(() => null);
-  if (!flagged(v1)) return { render: out, retried: false };
-  const correction = v1.addedGear
+  // Unreadable checks must not drop a usable render.
+  if (!gearFlag(v1) && !sceneFlag(v1)) return { render: out, retried: false };
+  const correction = gearFlag(v1)
     ? `A previous attempt wrongly ${v1.what ? `showed "${v1.what}"` : "added something that was not in the original photograph"}. Remove every trace of it. The output may contain only what is already in Image 1.`
     : `A previous attempt changed the scene${v1.what ? ` ("${v1.what}")` : ""}. Keep every person and object exactly as in the original.`;
   const retry = await renderLook(env, data, mime, brief, diagnosis, gear, kit, guide, correction).catch(() => null);
   if (!retry) {
-    return { render: null, retried: true, error: "The render added something that was not in the original frame. Try Make it real again." };
+    if (gearFlag(v1)) return { render: null, retried: true, error: "The render added lighting equipment that was not in the original frame. Try Make it real again." };
+    return { render: out, retried: true, warning: "This take may have changed the scene; check it before you keep it." };
   }
   const v2 = await verifyRender(env, data, mime, retry.data, retry.mimeType).catch(() => null);
-  if (flagged(v2)) {
-    return {
-      render: null,
-      retried: true,
-      error: v2.addedGear
-        ? "The render still showed lighting equipment in the frame. Try Make it real again."
-        : "The render still changed the scene. Try Make it real again.",
-    };
+  if (gearFlag(v2) || (gearFlag(v1) && !v2)) {
+    return { render: null, retried: true, error: "The render still showed lighting equipment in the frame. Try Make it real again." };
   }
-  return { render: retry, retried: true, warning: null };
+  return {
+    render: retry,
+    retried: true,
+    warning: sceneFlag(v2) ? "This take may have changed the scene; check it before you keep it." : null,
+  };
 }
 
 async function recheckRead(env, beforeData, beforeMime, afterData, afterMime, diagnosis) {
