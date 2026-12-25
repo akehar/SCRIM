@@ -12,9 +12,11 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
-  s.frameworks = 'ARKit', 'CoreML'
+  s.frameworks = 'ARKit', 'CoreML', 'CoreVideo', 'UIKit'
   s.libraries = 'z'
 
+  # Picks up ScrimDepthModule.swift, MoGe2Engine.swift, and ZipExtract.swift.
+  # Run `pod install` after adding those files so the Xcode target sees them.
   s.source_files = "**/*.{h,m,swift}"
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',

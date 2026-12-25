@@ -1,5 +1,6 @@
 import ARKit
 import CoreImage
+import CoreVideo
 import ExpoModulesCore
 import ImageIO
 import UIKit
@@ -308,9 +309,9 @@ private final class StillFrame: NSObject, ARSessionDelegate {
   }
 
   private func finish(_ photo: String?) {
-    guard active === self else { return }
+    guard Self.active === self else { return }
     session.pause()
-    active = nil
+    Self.active = nil
     done(photo)
   }
 }

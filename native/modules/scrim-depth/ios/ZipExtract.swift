@@ -17,8 +17,8 @@ enum ZipExtract {
       }
       let flags = u16(bytes, offset + 6)
       let method = u16(bytes, offset + 8)
-      var compSize = Int(u32(bytes, offset + 18))
-      var uncompSize = Int(u32(bytes, offset + 22))
+      let compSize = Int(u32(bytes, offset + 18))
+      let uncompSize = Int(u32(bytes, offset + 22))
       let nameLen = Int(u16(bytes, offset + 26))
       let extraLen = Int(u16(bytes, offset + 28))
       let nameStart = offset + 30
@@ -65,13 +65,19 @@ enum ZipExtract {
     var output = Data(count: max(expected, input.count * 2))
     var written = 0
     try input.withUnsafeBytes { src in
-      stream.next_in = UnsafeMutablePointer<Bytef>(mutating: src.bindMemory(to: Bytef.self).baseAddress)
+      guard let srcBase = src.bindMemory(to: Bytef.self).baseAddress else {
+        throw NSError(domain: "ScrimZip", code: 8, userInfo: [NSLocalizedDescriptionKey: "The model archive entry is empty."])
+      }
+      stream.next_in = UnsafeMutablePointer<Bytef>(mutating: srcBase)
       stream.avail_in = uInt(input.count)
       while true {
         if written == output.count { output.count += max(expected / 2, 64 * 1024) }
         let chunk = output.count - written
         let produced: Int = try output.withUnsafeMutableBytes { dst in
-          stream.next_out = dst.bindMemory(to: Bytef.self).baseAddress!.advanced(by: written)
+          guard let dstBase = dst.bindMemory(to: Bytef.self).baseAddress else {
+            throw NSError(domain: "ScrimZip", code: 9, userInfo: [NSLocalizedDescriptionKey: "Could not allocate unzip output."])
+          }
+          stream.next_out = dstBase.advanced(by: written)
           stream.avail_out = uInt(chunk)
           status = inflate(&stream, Z_NO_FLUSH)
           if status != Z_OK && status != Z_STREAM_END {

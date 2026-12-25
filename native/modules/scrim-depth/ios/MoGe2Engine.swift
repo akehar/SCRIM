@@ -1,6 +1,7 @@
 import CoreML
 import CoreVideo
 import Foundation
+import ObjectiveC
 import UIKit
 
 /// On-device MoGe-2 ViT-B Normal (504×504).
@@ -22,6 +23,14 @@ final class MoGe2Engine {
   private var model: MLModel?
   private var preparing = false
   var onProgress: (([String: Any]) -> Void)?
+  private static var progressObservationKey: UInt8 = 0
+
+  /// NSLock.lock() is unavailable from async contexts in Swift 6, so locking stays in sync helpers.
+  private func withLock<T>(_ body: () -> T) -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    return body()
+  }
 
   var isSupported: Bool {
     if #available(iOS 17.0, *) { return true }
@@ -78,22 +87,19 @@ final class MoGe2Engine {
 
   private func ensureModel() async throws {
     if model != nil { return }
-    lock.lock()
-    if preparing {
-      lock.unlock()
-      while model == nil && preparing {
+    let shouldWait = withLock { () -> Bool in
+      if preparing { return true }
+      preparing = true
+      return false
+    }
+    if shouldWait {
+      while model == nil && withLock({ preparing }) {
         try await Task.sleep(nanoseconds: 120_000_000)
       }
       if model != nil { return }
-    } else {
-      preparing = true
-      lock.unlock()
+      withLock { preparing = true }
     }
-    defer {
-      lock.lock()
-      preparing = false
-      lock.unlock()
-    }
+    defer { withLock { preparing = false } }
     if let url = compiledModelURL() ?? bundledCompiledURL() {
       emit(["phase": "load", "progress": 1, "message": "Loading HD normals…"])
       model = try load(url)
@@ -177,7 +183,7 @@ final class MoGe2Engine {
           "message": "Download HD Normals (184 MB) · \(Int(pct * 100))%",
         ])
       }
-      objc_setAssociatedObject(task, "scrimProgress", obs, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+      objc_setAssociatedObject(task, &Self.progressObservationKey, obs, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
       task.resume()
     }
   }
@@ -204,7 +210,7 @@ final class MoGe2Engine {
       throw NSError(domain: "ScrimMoGe", code: 7, userInfo: [NSLocalizedDescriptionKey: "MoGe-2 returned an unexpected output shape."])
     }
     let scaleArr = output.featureValue(for: "metric_scale")?.multiArrayValue
-    let scale = scaleArr?.count ?? 0 > 0 ? scaleArr![0].floatValue : 1
+    let scale: Float = (scaleArr?.count ?? 0) > 0 ? scaleArr![0].floatValue : 1
     var depth = Self.read2D(depthArr, size: Self.inputSize)
     let normal = Self.read3D(normalArr, size: Self.inputSize)
     let mask = Self.read2D(maskArr, size: Self.inputSize)
