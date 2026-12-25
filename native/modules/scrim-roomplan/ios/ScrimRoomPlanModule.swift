@@ -116,7 +116,11 @@ final class RoomScanViewController: UIViewController, RoomCaptureViewDelegate {
   }
 
   @objc private func cancelPressed() {
-    captureView.captureSession.stop(pauseARSession: true)
+    if #available(iOS 17.0, *) {
+      captureView.captureSession.stop(pauseARSession: true)
+    } else {
+      captureView.captureSession.stop()
+    }
     dismiss(animated: true) { self.completion?(.failure(RoomScanError.cancelled)) }
   }
 
